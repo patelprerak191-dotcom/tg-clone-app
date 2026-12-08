@@ -26,6 +26,7 @@ import android.widget.*
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -53,14 +54,36 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!Python.isStarted()) {
-            Python.start(AndroidPlatform(this))
-        }
-
+        ensureEngineInitialized()
         requestRequiredPermissions()
         start24x7Service()
         buildUi()
         uiHandler.post(pollRunnable)
+    }
+
+    private fun ensureEngineInitialized() {
+        try {
+            if (!Python.isStarted()) {
+                Python.start(AndroidPlatform(this))
+            }
+            val dbPath = File(filesDir, "bot_db.json").absolutePath
+            val tempDir = File(cacheDir, "temp").absolutePath
+            val pubDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "TGClone"
+            ).absolutePath
+
+            Python.getInstance().getModule("engine").callAttr(
+                "init_engine",
+                BuildConfig.TG_API_ID,
+                BuildConfig.TG_API_HASH,
+                BuildConfig.ADMIN_SECRET,
+                dbPath,
+                tempDir,
+                pubDir
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun start24x7Service() {
@@ -99,9 +122,7 @@ class MainActivity : Activity() {
                 startActivity(intent)
             } catch (_: Exception) {
             }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             try {
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                     data = Uri.parse("package:$packageName")
@@ -235,6 +256,7 @@ class MainActivity : Activity() {
         }
         root.addView(statusBanner)
 
+        // 1. ACTIVATION CARD
         activationCard = makeCard()
         activationCard.addView(makeTitle("🔒 Activate App"))
         val keyInput = makeInput("Enter Admin Access Key (TG24-...)")
@@ -242,15 +264,16 @@ class MainActivity : Activity() {
         activationCard.addView(makeBtn("✅ Activate Key", "#10B981") {
             val k = keyInput.text.toString()
             executor.execute {
-                val res = JSONObject(pyCall("verify_and_activate_key", k))
+                val res = safeJson(pyCall("verify_and_activate_key", k))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     refreshUiState()
                 }
             }
         })
         root.addView(activationCard)
 
+        // 2. LOGIN CARD
         loginCard = makeCard().apply { visibility = View.GONE }
         loginCard.addView(makeTitle("📱 Login Telegram Account"))
         val phoneInput = makeInput("+919876543210")
@@ -263,9 +286,9 @@ class MainActivity : Activity() {
         val sendOtpBtn = makeBtn("📩 Send OTP", "#2563EB") {
             toast("Sending OTP...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_send_code", phoneInput.text.toString()))
+                val res = safeJson(pyCall("ui_send_code", phoneInput.text.toString()))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     if (res.optBoolean("ok")) {
                         otpInput.visibility = View.VISIBLE
                         verifyOtpBtn.visibility = View.VISIBLE
@@ -274,10 +297,11 @@ class MainActivity : Activity() {
             }
         }
         verifyOtpBtn = makeBtn("🔓 Verify OTP", "#10B981") {
+            toast("Verifying OTP...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_verify_otp", otpInput.text.toString()))
+                val res = safeJson(pyCall("ui_verify_otp", otpInput.text.toString()))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     if (res.optBoolean("need_2fa")) {
                         twoFaInput.visibility = View.VISIBLE
                         verify2faBtn.visibility = View.VISIBLE
@@ -288,10 +312,11 @@ class MainActivity : Activity() {
         }.apply { visibility = View.GONE }
 
         verify2faBtn = makeBtn("🔐 Verify 2FA", "#10B981") {
+            toast("Verifying 2FA...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_verify_2fa", twoFaInput.text.toString()))
+                val res = safeJson(pyCall("ui_verify_2fa", twoFaInput.text.toString()))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     refreshUiState()
                 }
             }
@@ -305,6 +330,7 @@ class MainActivity : Activity() {
         loginCard.addView(verify2faBtn)
         root.addView(loginCard)
 
+        // 3. DASHBOARD CARD
         dashboardCard = makeCard().apply { visibility = View.GONE }
         dashboardCard.addView(makeTitle("🎯 Select Mode & Paste Link"))
 
@@ -353,24 +379,25 @@ class MainActivity : Activity() {
         dashboardCard.addView(makeBtn("🔍 Scan & Preview Clone", "#2563EB") {
             toast("Scanning messages...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_scan_clone", selectedMode, linkInput.text.toString()))
+                val res = safeJson(pyCall("ui_scan_clone", selectedMode, linkInput.text.toString()))
                 uiHandler.post {
                     if (res.optBoolean("ok")) {
                         scanResultView.text = res.optString("msg")
                         scanResultView.visibility = View.VISIBLE
                         confirmCloneBtn.visibility = View.VISIBLE
                     } else {
-                        toast(res.optString("msg"))
+                        toast(res.optString("msg", "Scan failed"))
                     }
                 }
             }
         })
 
         confirmCloneBtn = makeBtn("✅ Confirm & Start Clone", "#10B981") {
+            toast("Starting Clone...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_confirm_clone"))
+                val res = safeJson(pyCall("ui_confirm_clone"))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     scanResultView.visibility = View.GONE
                     confirmCloneBtn.visibility = View.GONE
                     refreshUiState()
@@ -382,9 +409,9 @@ class MainActivity : Activity() {
         dashboardCard.addView(makeBtn("📡 Start 24/7 Live Monitor", "#7C3AED") {
             toast("Setting up 24/7 Monitor...")
             executor.execute {
-                val res = JSONObject(pyCall("ui_add_monitor", selectedMode, linkInput.text.toString()))
+                val res = safeJson(pyCall("ui_add_monitor", selectedMode, linkInput.text.toString()))
                 uiHandler.post {
-                    toast(res.optString("msg"))
+                    toast(res.optString("msg", "Done"))
                     refreshUiState()
                 }
             }
@@ -392,8 +419,8 @@ class MainActivity : Activity() {
 
         dashboardCard.addView(makeBtn("⬇️ Download Single Video (10s Cooldown)", "#0284C7") {
             executor.execute {
-                val res = JSONObject(pyCall("ui_single_download", linkInput.text.toString()))
-                uiHandler.post { toast(res.optString("msg")) }
+                val res = safeJson(pyCall("ui_single_download", linkInput.text.toString()))
+                uiHandler.post { toast(res.optString("msg", "Done")) }
             }
         })
 
@@ -406,7 +433,15 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             background = cardBg("#D97706")
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { executor.execute { pyCall("ui_task_control", "pause") } }
+            setOnClickListener {
+                executor.execute {
+                    val res = safeJson(pyCall("ui_task_control", "pause"))
+                    uiHandler.post {
+                        toast(res.optString("msg", "Paused"))
+                        refreshUiState()
+                    }
+                }
+            }
         }
         val bResume = Button(this).apply {
             text = "▶️ Resume"
@@ -415,14 +450,30 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 setMargins(12, 0, 12, 0)
             }
-            setOnClickListener { executor.execute { pyCall("ui_task_control", "resume") } }
+            setOnClickListener {
+                executor.execute {
+                    val res = safeJson(pyCall("ui_task_control", "resume"))
+                    uiHandler.post {
+                        toast(res.optString("msg", "Resumed"))
+                        refreshUiState()
+                    }
+                }
+            }
         }
         val bStop = Button(this).apply {
             text = "🛑 Stop"
             setTextColor(Color.WHITE)
             background = cardBg("#DC2626")
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { executor.execute { pyCall("ui_task_control", "stop") } }
+            setOnClickListener {
+                executor.execute {
+                    val res = safeJson(pyCall("ui_task_control", "stop"))
+                    uiHandler.post {
+                        toast(res.optString("msg", "Stopped"))
+                        refreshUiState()
+                    }
+                }
+            }
         }
         ctrlRow.addView(bPause)
         ctrlRow.addView(bResume)
@@ -431,18 +482,23 @@ class MainActivity : Activity() {
 
         dashboardCard.addView(makeBtn("🔓 Logout Telegram Account", "#475569") {
             executor.execute {
-                pyCall("ui_logout")
-                uiHandler.post { refreshUiState() }
+                val res = safeJson(pyCall("ui_logout"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Logged out"))
+                    refreshUiState()
+                }
             }
         })
         root.addView(dashboardCard)
 
+        // 4. MONITORS CARD
         val monCard = makeCard()
         monCard.addView(makeTitle("📡 Active 24/7 Monitors"))
         monitorsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         monCard.addView(monitorsContainer)
         root.addView(monCard)
 
+        // 5. LOGS CARD
         val logCard = makeCard()
         logCard.addView(makeTitle("📟 Live Activity Logs"))
         logsView = TextView(this).apply {
@@ -478,22 +534,34 @@ class MainActivity : Activity() {
                 val sec = secretInput.text.toString()
                 val days = daysInput.text.toString().toIntOrNull() ?: 30
                 executor.execute {
-                    val ok = Python.getInstance().getModule("engine")
-                        .callAttr("verify_admin_secret", sec).toBoolean()
-                    uiHandler.post {
-                        if (!ok) {
-                            toast("❌ Wrong Admin Secret!")
-                        } else {
-                            val newKey = Python.getInstance().getModule("engine")
-                                .callAttr("generate_access_key", days).toString()
-                            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("AccessKey", newKey))
-                            AlertDialog.Builder(this)
-                                .setTitle("✅ Key Copied to Clipboard!")
-                                .setMessage(newKey)
-                                .setPositiveButton("OK", null)
-                                .show()
+                    try {
+                        ensureEngineInitialized()
+                        val mod = Python.getInstance().getModule("engine")
+                        val ok = mod.callAttr("verify_admin_secret", sec)?.toBoolean() ?: false
+                        uiHandler.post {
+                            if (!ok) {
+                                toast("❌ Wrong Admin Secret!")
+                            } else {
+                                executor.execute {
+                                    try {
+                                        val newKey = mod.callAttr("generate_access_key", days)?.toString() ?: ""
+                                        uiHandler.post {
+                                            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cb.setPrimaryClip(ClipData.newPlainText("AccessKey", newKey))
+                                            AlertDialog.Builder(this)
+                                                .setTitle("✅ Key Copied to Clipboard!")
+                                                .setMessage(newKey)
+                                                .setPositiveButton("OK", null)
+                                                .show()
+                                        }
+                                    } catch (e: Exception) {
+                                        uiHandler.post { toast("Error: ${e.message}") }
+                                    }
+                                }
+                            }
                         }
+                    } catch (e: Exception) {
+                        uiHandler.post { toast("Error: ${e.message}") }
                     }
                 }
             }
@@ -505,12 +573,13 @@ class MainActivity : Activity() {
         executor.execute {
             try {
                 val raw = pyCall("ui_get_state")
-                val obj = JSONObject(raw)
+                val obj = safeJson(raw)
+                if (!obj.has("licensed")) return@execute
                 uiHandler.post {
                     val licensed = obj.optBoolean("licensed")
                     val loggedIn = obj.optBoolean("logged_in")
-                    statusBanner.text = obj.optString("status")
-                    logsView.text = obj.optString("logs")
+                    statusBanner.text = obj.optString("status", "Running...")
+                    logsView.text = obj.optString("logs", "")
 
                     activationCard.visibility = if (!licensed) View.VISIBLE else View.GONE
                     loginCard.visibility = if (licensed && !loggedIn) View.VISIBLE else View.GONE
@@ -554,7 +623,13 @@ class MainActivity : Activity() {
                                     background = cardBg(if (paused) "#059669" else "#D97706")
                                     setOnClickListener {
                                         executor.execute {
-                                            pyCall("ui_monitor_control", mkey, if (paused) "resume" else "pause")
+                                            val res = safeJson(
+                                                pyCall("ui_monitor_control", mkey, if (paused) "resume" else "pause")
+                                            )
+                                            uiHandler.post {
+                                                toast(res.optString("msg", "Updated"))
+                                                refreshUiState()
+                                            }
                                         }
                                     }
                                 }
@@ -563,7 +638,13 @@ class MainActivity : Activity() {
                                     setTextColor(Color.WHITE)
                                     background = cardBg("#DC2626")
                                     setOnClickListener {
-                                        executor.execute { pyCall("ui_monitor_control", mkey, "stop") }
+                                        executor.execute {
+                                            val res = safeJson(pyCall("ui_monitor_control", mkey, "stop"))
+                                            uiHandler.post {
+                                                toast(res.optString("msg", "Stopped"))
+                                                refreshUiState()
+                                            }
+                                        }
                                     }
                                 }
                                 btns.addView(toggleBtn)
@@ -580,12 +661,29 @@ class MainActivity : Activity() {
     }
 
     private fun pyCall(func: String, vararg args: Any): String {
-        val mod = Python.getInstance().getModule("engine")
-        return mod.callAttr(func, *args).toString()
+        return try {
+            ensureEngineInitialized()
+            val mod = Python.getInstance().getModule("engine")
+            val res = mod.callAttr(func, *args)
+            res?.toString() ?: """{"ok":true,"msg":"Done"}"""
+        } catch (e: Exception) {
+            val clean = (e.message ?: "Error").replace("\"", "'").replace("\n", " ")
+            """{"ok":false,"msg":"$clean"}"""
+        }
+    }
+
+    private fun safeJson(raw: String): JSONObject {
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject("""{"ok":false,"msg":"Invalid response"}""")
+        }
     }
 
     private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        if (msg.isNotBlank()) {
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onDestroy() {
