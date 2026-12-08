@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var monitorsContainer: LinearLayout
 
     private var selectedMode = "no_topics"
+    private var selectedRange = "all"
     private var lastStateHash = ""
     private var updatingSafeCheck = false
 
@@ -229,6 +230,16 @@ class MainActivity : Activity() {
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 8, 0, 8)
+        }
+    }
+
+    private fun makeSubLabel(txt: String): TextView {
+        return TextView(this).apply {
+            text = txt
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 14, 0, 4)
         }
     }
 
@@ -465,7 +476,7 @@ class MainActivity : Activity() {
 
         dashboardCard.addView(makeDivider())
 
-        // --- SOURCE LINK & MODE ---
+        // --- SOURCE LINK, GROUP MODE & CLONE RANGE ---
         dashboardCard.addView(makeTitle("🎯 Source Link & Action"))
 
         val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
@@ -497,6 +508,37 @@ class MainActivity : Activity() {
         }
         dashboardCard.addView(modeGroup)
 
+        // Clone Range Selector (All / Link ke Neeche / Link ke Upar)
+        dashboardCard.addView(makeSubLabel("📍 Clone Range (Sequence-wise):"))
+        val rangeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rRangeAll = RadioButton(this).apply {
+            text = "🌐 Poora Group / Topic (All)"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            id = View.generateViewId()
+            isChecked = true
+        }
+        val rRangeBelow = RadioButton(this).apply {
+            text = "⬇️ Is Link ke Neeche (Link → End)"
+            setTextColor(Color.parseColor("#86EFAC"))
+            id = View.generateViewId()
+        }
+        val rRangeAbove = RadioButton(this).apply {
+            text = "⬆️ Is Link ke Upar (Start → Link)"
+            setTextColor(Color.parseColor("#FDE68A"))
+            id = View.generateViewId()
+        }
+        rangeGroup.addView(rRangeAll)
+        rangeGroup.addView(rRangeBelow)
+        rangeGroup.addView(rRangeAbove)
+        rangeGroup.setOnCheckedChangeListener { _, checkedId ->
+            selectedRange = when (checkedId) {
+                rRangeBelow.id -> "below"
+                rRangeAbove.id -> "above"
+                else -> "all"
+            }
+        }
+        dashboardCard.addView(rangeGroup)
+
         val linkInput = makeInput("Paste Source Link: https://t.me/c/...")
         dashboardCard.addView(linkInput)
 
@@ -526,10 +568,12 @@ class MainActivity : Activity() {
 
         lateinit var confirmCloneBtn: Button
 
-        dashboardCard.addView(makeBtn("🔍 Scan & Preview Full Clone", "#2563EB") {
+        dashboardCard.addView(makeBtn("🔍 Scan & Preview Clone", "#2563EB") {
             toast("Scanning messages...")
             executor.execute {
-                val res = safeJson(pyCall("ui_scan_clone", selectedMode, linkInput.text.toString()))
+                val res = safeJson(
+                    pyCall("ui_scan_clone", selectedMode, selectedRange, linkInput.text.toString())
+                )
                 uiHandler.post {
                     if (res.optBoolean("ok")) {
                         scanResultView.text = res.optString("msg")
@@ -559,7 +603,9 @@ class MainActivity : Activity() {
         dashboardCard.addView(makeBtn("📡 Start 24/7 Live Monitor", "#7C3AED") {
             toast("Setting up 24/7 Monitor...")
             executor.execute {
-                val res = safeJson(pyCall("ui_add_monitor", selectedMode, linkInput.text.toString()))
+                val res = safeJson(
+                    pyCall("ui_add_monitor", selectedMode, selectedRange, linkInput.text.toString())
+                )
                 uiHandler.post {
                     toast(res.optString("msg", "Done"))
                     refreshUiState()
