@@ -1,4 +1,5 @@
 import os
+import re
 import math
 import time
 import asyncio
@@ -17,9 +18,17 @@ from telethon.tl.types import (
 from telethon.tl.types.upload import FileCdnRedirect
 from telethon.errors import FloodWaitError, FileReferenceExpiredError, FileMigrateError
 
-# Reusable connection pool per (client_id, dc_id) -> {"senders": [...], "ts": float}
 _SENDER_POOL = {}
 _POOL_TTL = 120
+
+
+def get_flood_wait_seconds(err):
+    if isinstance(err, FloodWaitError):
+        return getattr(err, "seconds", 10)
+    m = re.search(r"FLOOD_(?:PREMIUM_)?WAIT_(\d+)", str(err))
+    if m:
+        return int(m.group(1))
+    return None
 
 
 async def _close_senders(senders):
@@ -99,7 +108,7 @@ async def _fallback_download(client, location, out, progress_callback=None):
     return out
 
 
-async def download_file(client, location, out, progress_callback=None):
+async def download_file(client, location, out, progress_callback=None, wait_callback=None, safe_mode=True):
     size = getattr(location, "size", 0) or 0
     dc_id = getattr(location, "dc_id", None)
 
@@ -113,28 +122,42 @@ async def download_file(client, location, out, progress_callback=None):
         thumb_size=""
     )
 
-    # Telegram max allowed chunk for GetFileRequest = 1 MB (1048576 bytes)
-    part_size = 1024 * 1024
-    part_count = math.ceil(size / part_size)
-    conn_count = min(part_count, 4 if size < 10 * 1024 * 1024 else 8)
-    pipeline_per_conn = 2 if part_count > conn_count else 1
+    if safe_mode:
+        part_size = 512 * 1024
+        part_count = math.ceil(size / part_size)
+        conn_count = min(part_count, 2)
+        pipeline_per_conn = 1
+    else:
+        part_size = 1024 * 1024
+        part_count = math.ceil(size / part_size)
+        conn_count = min(part_count, 4 if size < 10 * 1024 * 1024 else 8)
+        pipeline_per_conn = 2 if part_count > conn_count else 1
 
     try:
         senders = await _get_parallel_senders(client, dc_id, conn_count)
         next_part = 0
         downloaded = 0
+        throttled = False
+        cooldown_until = 0.0
 
-        async def worker(sender):
-            nonlocal next_part, downloaded
+        async def worker(sender, wid):
+            nonlocal next_part, downloaded, throttled, cooldown_until
             while True:
+                if throttled and wid >= 2:
+                    break
                 if next_part >= part_count:
                     break
+
                 part_idx = next_part
                 next_part += 1
                 offset = part_idx * part_size
 
                 retries = 0
                 while True:
+                    now = time.time()
+                    if cooldown_until > now:
+                        await asyncio.sleep((cooldown_until - now) + (wid * 0.4))
+
                     try:
                         res = await sender.send(
                             GetFileRequest(
@@ -155,21 +178,30 @@ async def download_file(client, location, out, progress_callback=None):
                                 if asyncio.iscoroutine(cb_res):
                                     await cb_res
                         break
-                    except FloodWaitError as fw:
-                        await asyncio.sleep(fw.seconds + 2)
                     except (FileReferenceExpiredError, FileMigrateError, asyncio.CancelledError):
                         raise
-                    except Exception:
-                        retries += 1
-                        if retries >= 3:
-                            raise
-                        await asyncio.sleep(1.5)
+                    except Exception as e:
+                        wait_s = get_flood_wait_seconds(e)
+                        if wait_s is not None:
+                            throttled = True
+                            target = time.time() + wait_s + 1.5
+                            if target > cooldown_until:
+                                cooldown_until = target
+                                if wait_callback:
+                                    wait_callback(wait_s)
+                            await asyncio.sleep(max(1.0, cooldown_until - time.time()) + (wid * 0.4))
+                            continue
 
-        tasks = [
-            asyncio.create_task(worker(s))
-            for s in senders
-            for _ in range(pipeline_per_conn)
+                        retries += 1
+                        if retries >= 4:
+                            raise
+                        await asyncio.sleep(2)
+
+        worker_list = [
+            (s, idx)
+            for idx, s in enumerate([s for s in senders for _ in range(pipeline_per_conn)])
         ]
+        tasks = [asyncio.create_task(worker(s, wid)) for s, wid in worker_list]
         try:
             await asyncio.gather(*tasks)
         except BaseException:
@@ -189,13 +221,12 @@ async def download_file(client, location, out, progress_callback=None):
         return await _fallback_download(client, location, out, progress_callback)
 
 
-async def upload_file(client, file, name=None, progress_callback=None):
+async def upload_file(client, file, name=None, progress_callback=None, wait_callback=None, safe_mode=True):
     file.seek(0, os.SEEK_END)
     file_size = file.tell()
     file.seek(0)
 
     file_name = name or os.path.basename(getattr(file, "name", "file.mp4"))
-    # Telegram max allowed chunk for SaveBigFilePartRequest = 512 KB
     part_size = 512 * 1024
     part_count = max(1, math.ceil(file_size / part_size))
     is_big = file_size > 10 * 1024 * 1024
@@ -207,10 +238,21 @@ async def upload_file(client, file, name=None, progress_callback=None):
             chunk = file.read(part_size)
             if not chunk:
                 break
-            if is_big:
-                await client(SaveBigFilePartRequest(file_id, idx, part_count, chunk))
-            else:
-                await client(SaveFilePartRequest(file_id, idx, chunk))
+            while True:
+                try:
+                    if is_big:
+                        await client(SaveBigFilePartRequest(file_id, idx, part_count, chunk))
+                    else:
+                        await client(SaveFilePartRequest(file_id, idx, chunk))
+                    break
+                except Exception as e:
+                    wait_s = get_flood_wait_seconds(e)
+                    if wait_s is not None:
+                        if wait_callback:
+                            wait_callback(wait_s)
+                        await asyncio.sleep(wait_s + 1.5)
+                        continue
+                    raise
             uploaded += len(chunk)
             if progress_callback:
                 cb_res = progress_callback(min(uploaded, file_size), file_size)
@@ -219,19 +261,28 @@ async def upload_file(client, file, name=None, progress_callback=None):
         return InputFileBig(file_id, part_count, file_name) if is_big else InputFile(file_id, part_count, file_name, "")
 
     dc_id = client.session.dc_id
-    conn_count = min(part_count, 6)
-    pipeline_per_conn = 2 if part_count > conn_count else 1
+    if safe_mode:
+        conn_count = min(part_count, 3)
+        pipeline_per_conn = 1
+    else:
+        conn_count = min(part_count, 6)
+        pipeline_per_conn = 2 if part_count > conn_count else 1
 
     try:
         senders = await _get_parallel_senders(client, dc_id, conn_count)
         next_part = 0
         uploaded = 0
+        throttled = False
+        cooldown_until = 0.0
 
-        async def worker(sender):
-            nonlocal next_part, uploaded
+        async def worker(sender, wid):
+            nonlocal next_part, uploaded, throttled, cooldown_until
             while True:
+                if throttled and wid >= 2:
+                    break
                 if next_part >= part_count:
                     break
+
                 part_idx = next_part
                 next_part += 1
 
@@ -242,6 +293,10 @@ async def upload_file(client, file, name=None, progress_callback=None):
 
                 retries = 0
                 while True:
+                    now = time.time()
+                    if cooldown_until > now:
+                        await asyncio.sleep((cooldown_until - now) + (wid * 0.4))
+
                     try:
                         if is_big:
                             await sender.send(SaveBigFilePartRequest(file_id, part_idx, part_count, chunk))
@@ -253,21 +308,30 @@ async def upload_file(client, file, name=None, progress_callback=None):
                             if asyncio.iscoroutine(cb_res):
                                 await cb_res
                         break
-                    except FloodWaitError as fw:
-                        await asyncio.sleep(fw.seconds + 2)
                     except asyncio.CancelledError:
                         raise
-                    except Exception:
-                        retries += 1
-                        if retries >= 3:
-                            raise
-                        await asyncio.sleep(1.5)
+                    except Exception as e:
+                        wait_s = get_flood_wait_seconds(e)
+                        if wait_s is not None:
+                            throttled = True
+                            target = time.time() + wait_s + 1.5
+                            if target > cooldown_until:
+                                cooldown_until = target
+                                if wait_callback:
+                                    wait_callback(wait_s)
+                            await asyncio.sleep(max(1.0, cooldown_until - time.time()) + (wid * 0.4))
+                            continue
 
-        tasks = [
-            asyncio.create_task(worker(s))
-            for s in senders
-            for _ in range(pipeline_per_conn)
+                        retries += 1
+                        if retries >= 4:
+                            raise
+                        await asyncio.sleep(2)
+
+        worker_list = [
+            (s, idx)
+            for idx, s in enumerate([s for s in senders for _ in range(pipeline_per_conn)])
         ]
+        tasks = [asyncio.create_task(worker(s, wid)) for s, wid in worker_list]
         try:
             await asyncio.gather(*tasks)
         except BaseException:
