@@ -17,7 +17,12 @@ from telethon.tl.functions.channels import (
     CreateForumTopicRequest,
     EditAdminRequest
 )
-from telethon.tl.types import MessageMediaWebPage, ChatAdminRights
+from telethon.tl.types import (
+    MessageMediaWebPage,
+    ChatAdminRights,
+    DocumentAttributeVideo,
+    DocumentAttributeFilename
+)
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
@@ -28,7 +33,7 @@ from telethon.errors import (
 from FastTelethon import download_file, upload_file, get_flood_wait_seconds
 
 LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(?:(\d+)/)?(\d+)")
-PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)")
+PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(?:(\d+)/)?(\d+)")
 
 API_ID = 0
 API_HASH = ""
@@ -200,8 +205,10 @@ async def parse_msg_link(link):
     pm = PUBLIC_LINK_PATTERN.search(s)
     if pm and pm.group(1).lower() != "c":
         ent = await user_client.get_entity(pm.group(1))
-        chat_id = int(f"-100{ent.id}") if hasattr(ent, "broadcast") or hasattr(ent, "megagroup") else ent.id
-        return chat_id, None, int(pm.group(2))
+        chat_id = int(f"-100{ent.id}") if (hasattr(ent, "broadcast") or hasattr(ent, "megagroup")) else ent.id
+        topic_id = int(pm.group(2)) if pm.group(2) else None
+        msg_id = int(pm.group(3))
+        return chat_id, topic_id, msg_id
     return None, None, None
 
 
@@ -472,7 +479,7 @@ async def delete_temp_status(uploader, dest_id, status_msg):
         pass
 
 
-# ---------------- UNIFIED HYBRID MEDIA TRANSFER ----------------
+# ---------------- UNIFIED HYBRID MEDIA TRANSFER (MP4 + THUMBNAIL) ----------------
 async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_bot, label, temp_prefix="vid"):
     fresh = await user_client.get_messages(source_id, ids=msg_id)
     if not fresh or fresh.action:
@@ -493,6 +500,7 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
 
     if is_media and (fresh.document or fresh.photo):
         file_path = None
+        thumb_path = None
         status_msg = None
         try:
             try:
@@ -512,8 +520,19 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
                 except Exception:
                     pass
 
-            ext = getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")
-            file_path = os.path.join(TEMP_DIR, f"{temp_prefix}_{fresh.id}_{int(time.time())}{ext}")
+            orig_ext = (getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")).lower()
+            orig_name = getattr(fresh.file, "name", None) or f"{temp_prefix}_{fresh.id}{orig_ext}"
+            is_video = bool(fresh.video or orig_ext in (".mp4", ".mkv", ".mov", ".webm", ".avi"))
+
+            if is_video and orig_ext != ".mp4":
+                base_no_ext = os.path.splitext(orig_name)[0]
+                upload_name = f"{base_no_ext}.mp4"
+                save_ext = ".mp4"
+            else:
+                upload_name = orig_name
+                save_ext = orig_ext
+
+            file_path = os.path.join(TEMP_DIR, f"{temp_prefix}_{fresh.id}_{int(time.time())}{save_ext}")
 
             dl_cb = make_progress_cb(f"⬇️ {label} DL", update_group_status)
             if fresh.document:
@@ -527,29 +546,65 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
             else:
                 file_path = await user_client.download_media(fresh, file=file_path, progress_callback=dl_cb)
 
+            send_kwargs = {
+                "caption": fresh.text or "",
+                "reply_to": reply_to_id
+            }
+
+            if fresh.document:
+                attrs = []
+                has_vid_attr = False
+                for a in (getattr(fresh.document, "attributes", None) or []):
+                    if isinstance(a, DocumentAttributeVideo):
+                        has_vid_attr = True
+                        attrs.append(DocumentAttributeVideo(
+                            duration=a.duration,
+                            w=a.w,
+                            h=a.h,
+                            round_message=getattr(a, "round_message", False),
+                            supports_streaming=True
+                        ))
+                    elif not isinstance(a, DocumentAttributeFilename):
+                        attrs.append(a)
+
+                if is_video and not has_vid_attr:
+                    attrs.append(DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True))
+                attrs.append(DocumentAttributeFilename(file_name=upload_name))
+
+                send_kwargs["attributes"] = attrs
+                send_kwargs["supports_streaming"] = is_video
+
+                if getattr(fresh.document, "thumbs", None):
+                    try:
+                        tp = os.path.join(TEMP_DIR, f"th_{fresh.id}_{int(time.time())}.jpg")
+                        thumb_path = await user_client.download_media(fresh, thumb=-1, file=tp)
+                        if thumb_path and os.path.exists(thumb_path):
+                            send_kwargs["thumb"] = thumb_path
+                    except Exception:
+                        thumb_path = None
+
             ul_prefix = f"🤖⬆️ {label} UL" if uploader is bot_client else f"⬆️ {label} UL"
             ul_cb = make_progress_cb(ul_prefix, update_group_status)
             with open(file_path, "rb") as f:
                 up = await upload_file(
-                    uploader, f, name=os.path.basename(file_path),
+                    uploader, f, name=upload_name,
                     progress_callback=ul_cb,
                     wait_callback=make_wait_cb(),
                     safe_mode=safe
                 )
 
             await update_group_status(f"📤 Finalizing {label}...")
-            await uploader.send_file(
-                dest_id,
-                up,
-                caption=fresh.text or "",
-                supports_streaming=True,
-                reply_to=reply_to_id
-            )
+            await uploader.send_file(dest_id, up, **send_kwargs)
             return "media"
         finally:
             if file_path and os.path.exists(file_path):
                 try:
                     os.remove(file_path)
+                except Exception:
+                    pass
+            if thumb_path and os.path.exists(thumb_path):
+                try:
+                    os.remove(thumb_path)
                 except Exception:
                     pass
             await delete_temp_status(uploader, dest_id, status_msg)
@@ -725,18 +780,23 @@ async def run_clone_task():
     use_bot = bool(job.get("use_bot", False))
     dest_is_forum = bool(job.get("dest_is_forum", mode == "all_topics"))
     last_id = job.get("last_msg_id", 0)
+    max_msg_id = job.get("max_msg_id")
     copied = job.get("copied_count", 0)
     total = job.get("total_count", "?")
     media_since_rest = 0
 
     tag = "🤖 Hybrid Bot" if use_bot else "👤 Direct"
-    add_log(f"📦 Cloning -> {dest_title} [{tag}] ({copied}/{total})")
+    range_note = job.get("range_label", "All")
+    add_log(f"📦 Cloning [{range_note}] -> {dest_title} [{tag}] ({copied}/{total})")
     kwargs = {"min_id": last_id, "reverse": True}
     if mode == "only_topic" and topic_id:
         kwargs["reply_to"] = topic_id
 
     try:
         async for msg in user_client.iter_messages(src_id, **kwargs):
+            if max_msg_id and msg.id > max_msg_id:
+                break
+
             if not pause_event.is_set():
                 add_log(f"⏸️ Clone Paused at {copied}/{total}")
                 await pause_event.wait()
@@ -842,7 +902,9 @@ async def run_single_download(chat_id, msg_id):
         is_media = bool(msg.media and not isinstance(msg.media, MessageMediaWebPage))
         if is_media:
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-            ext = getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")
+            ext = (getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")).lower()
+            if msg.video or ext in (".mkv", ".mov", ".webm", ".avi"):
+                ext = ".mp4"
             out_path = os.path.join(DOWNLOAD_DIR, f"TG_{msg_id}_{int(time.time())}{ext}")
             dl_cb = make_progress_cb("⬇️ Phone DL")
             if msg.document:
@@ -1250,24 +1312,42 @@ def ui_single_to_group(link):
         return json.dumps({"ok": False, "msg": str(e)})
 
 
-def ui_scan_clone(mode, link):
-    match = LINK_PATTERN.search(link or "")
-    if not match:
-        return json.dumps({"ok": False, "msg": "Invalid link! Use https://t.me/c/..."})
-    src_id = int(f"-100{match.group(1)}")
-    topic_id = int(match.group(2)) if match.group(2) else None
-    if mode == "only_topic" and not topic_id:
-        return json.dumps({"ok": False, "msg": "Only Topic ke liye topic ke andar ka link dalein (2 numbers wala)."})
-
+def ui_scan_clone(mode, range_mode, link):
     async def _scan():
         global pending_preview
         if not await ensure_user_connected():
             return {"ok": False, "msg": "Telegram disconnected! Check internet."}
+
+        src_id, topic_id, anchor_id = await parse_msg_link(link)
+        if not src_id or not anchor_id:
+            return {"ok": False, "msg": "Invalid link! Sahi message link paste karein."}
+        if mode == "only_topic" and not topic_id:
+            return {"ok": False, "msg": "Only Topic ke liye topic ke andar ka link dalein (2 numbers wala)."}
+
+        rmode = (range_mode or "all").strip().lower()
+        if rmode == "below":
+            start_min_id = max(0, anchor_id - 1)
+            max_msg_id = None
+            range_label = f"Msg #{anchor_id} -> End (Neeche)"
+        elif rmode == "above":
+            start_min_id = 0
+            max_msg_id = anchor_id
+            range_label = f"Start -> Msg #{anchor_id} (Upar)"
+        else:
+            start_min_id = 0
+            max_msg_id = None
+            range_label = "All Messages (Poora)"
+
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Backup")
-        kwargs = {"reply_to": topic_id} if (mode == "only_topic" and topic_id) else {}
+        kwargs = {"min_id": start_min_id, "reverse": True}
+        if mode == "only_topic" and topic_id:
+            kwargs["reply_to"] = topic_id
+
         v = d = p = t = tot = 0
         async for m in user_client.iter_messages(src_id, **kwargs):
+            if max_msg_id and m.id > max_msg_id:
+                break
             if m.action:
                 continue
             is_m = bool(m.media and not isinstance(m.media, MessageMediaWebPage))
@@ -1282,11 +1362,26 @@ def ui_scan_clone(mode, link):
                     t += 1; tot += 1
             elif m.text:
                 t += 1; tot += 1
-        pending_preview = {"source_id": src_id, "orig_title": title, "mode": mode, "topic_id": topic_id, "total": tot}
+
+        pending_preview = {
+            "source_id": src_id,
+            "orig_title": title,
+            "mode": mode,
+            "topic_id": topic_id,
+            "start_min_id": start_min_id,
+            "max_msg_id": max_msg_id,
+            "range_label": range_label,
+            "total": tot
+        }
         dest_info = db["dest_chat"]["title"] if db.get("dest_chat") else "Auto-Create New Backup"
         return {
             "ok": True,
-            "msg": f"Source: {title}\nTarget: {dest_info}\nTotal: {tot} (Videos: {v}, Files: {d}, Photos: {p}, Text: {t})"
+            "msg": (
+                f"Source: {title}\n"
+                f"Target: {dest_info}\n"
+                f"Range: {range_label}\n"
+                f"Total: {tot} (Videos: {v}, Files: {d}, Photos: {p}, Text: {t})"
+            )
         }
 
     try:
@@ -1353,7 +1448,9 @@ def ui_confirm_clone():
             "mode": mode,
             "topic_id": pv["topic_id"],
             "topic_map": tmap,
-            "last_msg_id": 0,
+            "last_msg_id": pv.get("start_min_id", 0),
+            "max_msg_id": pv.get("max_msg_id"),
+            "range_label": pv.get("range_label", "All"),
             "copied_count": 0,
             "total_count": pv["total"]
         }
@@ -1367,22 +1464,21 @@ def ui_confirm_clone():
         return json.dumps({"ok": False, "msg": str(e)})
 
 
-def ui_add_monitor(mode, link):
-    match = LINK_PATTERN.search(link or "")
-    if not match:
-        return json.dumps({"ok": False, "msg": "Invalid link!"})
-    src_id = int(f"-100{match.group(1)}")
-    topic_id = int(match.group(2)) if match.group(2) else None
-    if mode == "only_topic" and not topic_id:
-        return json.dumps({"ok": False, "msg": "Only Topic ke liye topic ke andar ka link dalein."})
-
-    mkey = f"{src_id}_{topic_id or mode}"
-    if mkey in db.get("monitors", {}):
-        return json.dumps({"ok": False, "msg": "Already monitoring!"})
-
+def ui_add_monitor(mode, range_mode, link):
     async def _add():
         if not await ensure_user_connected():
             return {"ok": False, "msg": "Telegram disconnected!"}
+
+        src_id, topic_id, anchor_id = await parse_msg_link(link)
+        if not src_id or not anchor_id:
+            return {"ok": False, "msg": "Invalid link! Sahi message link paste karein."}
+        if mode == "only_topic" and not topic_id:
+            return {"ok": False, "msg": "Only Topic ke liye topic ke andar ka link dalein."}
+
+        mkey = f"{src_id}_{topic_id or mode}"
+        if mkey in db.get("monitors", {}):
+            return {"ok": False, "msg": "Already monitoring!"}
+
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Live")
         dest_cfg = db.get("dest_chat")
@@ -1417,6 +1513,9 @@ def ui_add_monitor(mode, link):
             if db.get("bot_token"):
                 use_bot = await try_promote_bot_in_new_chat(dest_id)
 
+        rmode = (range_mode or "all").strip().lower()
+        start_from = max(0, anchor_id - 1) if rmode == "below" else 0
+
         db["monitors"][mkey] = {
             "source_id": src_id,
             "source_title": title,
@@ -1430,7 +1529,7 @@ def ui_add_monitor(mode, link):
             "topic_map": tmap,
             "paused": False,
             "backfill_done": False,
-            "last_msg_id": 0
+            "last_msg_id": start_from
         }
         save_db()
         add_log(f"📡 Added 24/7 Monitor -> {new_title}")
