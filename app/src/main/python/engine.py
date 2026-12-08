@@ -240,6 +240,18 @@ def make_progress_cb(prefix):
     return cb
 
 
+async def ensure_user_connected():
+    global user_client
+    if not user_client:
+        if db.get("session"):
+            await connect_saved_session()
+        else:
+            return False
+    if user_client and not user_client.is_connected():
+        await user_client.connect()
+    return bool(user_client and await user_client.is_user_authorized())
+
+
 # ---------------- 24/7 MONITOR WORKERS ----------------
 async def copy_monitor_msg(mon, msg_id):
     source_id = mon["source_id"]
@@ -250,6 +262,8 @@ async def copy_monitor_msg(mon, msg_id):
 
     while retries < 3:
         try:
+            if not await ensure_user_connected():
+                return False
             fresh = await user_client.get_messages(source_id, ids=msg_id)
             if not fresh or fresh.action:
                 return True
@@ -305,7 +319,7 @@ async def copy_monitor_msg(mon, msg_id):
 async def monitor_backfill_worker():
     global monitor_busy
     while True:
-        if not user_client or not user_client.is_connected() or not is_licensed():
+        if not db.get("session") or not is_licensed():
             await asyncio.sleep(4)
             continue
 
@@ -313,6 +327,10 @@ async def monitor_backfill_worker():
         for mkey in list(db.get("monitors", {}).keys()):
             mon = db.get("monitors", {}).get(mkey)
             if not mon or mon.get("paused") or mon.get("backfill_done", True):
+                continue
+
+            if not await ensure_user_connected():
+                await asyncio.sleep(5)
                 continue
 
             found = True
@@ -392,6 +410,11 @@ async def run_clone_task():
     if not job:
         return
 
+    if not await ensure_user_connected():
+        add_log("❌ Not logged in! Please login first.")
+        current_task = None
+        return
+
     src_id = job["source_id"]
     dest_id = job["dest_id"]
     dest_title = job["dest_title"]
@@ -422,6 +445,9 @@ async def run_clone_task():
 
             while True:
                 try:
+                    if not await ensure_user_connected():
+                        await asyncio.sleep(5)
+                        continue
                     fresh = await user_client.get_messages(src_id, ids=msg.id)
                     if not fresh:
                         job["last_msg_id"] = msg.id
@@ -501,7 +527,7 @@ async def run_clone_task():
         save_db()
         add_log(f"🎉 Clone Complete! Total {copied}/{total} copied to {dest_title}")
     except asyncio.CancelledError:
-        add_log(f"🛑 Clone Stopped at {copied}/{total} (Saved in Phone DB)")
+        add_log(f"🛑 Clone Stopped at {copied}/{total} (Progress Saved! Tap Resume anytime)")
     except Exception as e:
         add_log(f"❌ Clone Error: {e}")
     finally:
@@ -512,6 +538,10 @@ async def run_single_download(chat_id, msg_id):
     global current_task, last_finish_time
     pause_event.set()
     try:
+        if not await ensure_user_connected():
+            add_log("❌ Not logged in! Please login first.")
+            return
+
         elapsed = time.time() - last_finish_time
         if last_finish_time > 0 and elapsed < 10:
             w = int(10 - elapsed) + 1
@@ -581,7 +611,8 @@ async def connect_saved_session():
 
         if db.get("clone_job") and db["clone_job"].get("active") and is_licensed():
             global current_task
-            current_task = asyncio.create_task(run_clone_task())
+            if not current_task or current_task.done():
+                current_task = asyncio.create_task(run_clone_task())
     except Exception as e:
         add_log(f"❌ Connect error: {e}")
 
@@ -622,15 +653,20 @@ def run_coro(coro, timeout=30):
         if loop is not None:
             break
         time.sleep(0.1)
+    if loop is None:
+        raise RuntimeError("Engine starting, try again in 2 seconds")
     fut = asyncio.run_coroutine_threadsafe(coro, loop)
     return fut.result(timeout=timeout)
 
 
 # ---------------- UI BRIDGE FUNCTIONS ----------------
 def ui_send_code(phone):
+    p = (phone or "").replace(" ", "").strip()
+    if not p.startswith("+") or len(p) < 10:
+        return json.dumps({"ok": False, "msg": "Country code ke sath number dalein (e.g. +919876543210)"})
+
     async def _task():
         global login_client, login_phone, login_hash
-        p = phone.replace(" ", "").strip()
         login_client = TelegramClient(StringSession(), API_ID, API_HASH)
         await login_client.connect()
         sent = await login_client.send_code_request(p)
@@ -645,8 +681,11 @@ def ui_send_code(phone):
 
 
 def ui_verify_otp(code_str):
+    if not login_client:
+        return json.dumps({"ok": False, "need_2fa": False, "msg": "Pehle Send OTP dabayein!"})
+
     async def _task():
-        code = code_str.replace(" ", "").replace("-", "").strip()
+        code = (code_str or "").replace(" ", "").replace("-", "").strip()
         try:
             await login_client.sign_in(phone=login_phone, code=code, phone_code_hash=login_hash)
             db["session"] = login_client.session.save()
@@ -666,6 +705,9 @@ def ui_verify_otp(code_str):
 
 
 def ui_verify_2fa(password):
+    if not login_client:
+        return json.dumps({"ok": False, "msg": "Session expired, dobara OTP bhejein!"})
+
     async def _task():
         try:
             await login_client.sign_in(password=password)
@@ -695,12 +737,14 @@ def ui_logout():
         db["session"] = None
         save_db()
         add_log("🔓 Logged out.")
-        return True
+        return {"ok": True, "msg": "Logged out!"}
 
     try:
-        run_coro(_task(), 10)
-    except Exception:
-        pass
+        return json.dumps(run_coro(_task(), 10))
+    except Exception as e:
+        db["session"] = None
+        save_db()
+        return json.dumps({"ok": True, "msg": f"Logged out ({e})"})
 
 
 def ui_single_download(link):
@@ -733,6 +777,8 @@ def ui_scan_clone(mode, link):
 
     async def _scan():
         global pending_preview
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Telegram disconnected! Check internet."}
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Backup")
         kwargs = {"reply_to": topic_id} if (mode == "only_topic" and topic_id) else {}
@@ -769,6 +815,8 @@ def ui_confirm_clone():
 
     async def _start_clone():
         global pending_preview, current_task
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Telegram disconnected!"}
         pv = pending_preview
         pending_preview = None
         mode = pv["mode"]
@@ -818,6 +866,8 @@ def ui_add_monitor(mode, link):
         return json.dumps({"ok": False, "msg": "Already monitoring!"})
 
     async def _add():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Telegram disconnected!"}
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Live")
         if mode == "all_topics":
@@ -853,42 +903,67 @@ def ui_add_monitor(mode, link):
 
 
 def ui_task_control(action):
+    msg_out = "Done"
+
     def _ctrl():
         global current_task
-        if action == "pause" and pause_event:
-            pause_event.clear()
+        if action == "pause":
+            if pause_event:
+                pause_event.clear()
+            add_log("⏸️ Pausing task...")
         elif action == "resume":
             if pause_event:
                 pause_event.set()
             if (not current_task or current_task.done()) and db.get("clone_job"):
                 current_task = asyncio.create_task(run_clone_task())
+                add_log("▶️ Resuming saved clone...")
+            elif current_task and not current_task.done():
+                add_log("▶️ Resumed!")
+            else:
+                add_log("ℹ️ Resume karne ke liye koi pending task nahi hai.")
         elif action == "stop":
             if pause_event:
                 pause_event.set()
             if current_task and not current_task.done():
                 current_task.cancel()
-            db["clone_job"] = None
-            save_db()
-            add_log("🗑️ Clone job cleared.")
+                add_log("🛑 Stopping task (progress saved)...")
+            elif db.get("clone_job"):
+                db["clone_job"] = None
+                save_db()
+                add_log("🗑️ Saved clone job cleared.")
+            else:
+                add_log("ℹ️ Koi task nahi chal raha.")
 
     if loop:
         loop.call_soon_threadsafe(_ctrl)
+        msg_out = f"Task {action} triggered!"
+    return json.dumps({"ok": True, "msg": msg_out})
 
 
 def ui_monitor_control(mkey, action):
     if mkey not in db.get("monitors", {}):
-        return
-    if action == "pause":
-        db["monitors"][mkey]["paused"] = True
-        add_log(f"⏸️ Monitor paused: {db['monitors'][mkey]['source_title']}")
-    elif action == "resume":
-        db["monitors"][mkey]["paused"] = False
-        add_log(f"▶️ Monitor resumed: {db['monitors'][mkey]['source_title']}")
-    elif action == "stop":
-        title = db["monitors"][mkey]["source_title"]
-        db["monitors"].pop(mkey, None)
-        add_log(f"🛑 Monitor stopped: {title}")
-    save_db()
+        return json.dumps({"ok": False, "msg": "Monitor not found!"})
+
+    def _mctrl():
+        if mkey not in db.get("monitors", {}):
+            return
+        if action == "pause":
+            db["monitors"][mkey]["paused"] = True
+            add_log(f"⏸️ Monitor paused: {db['monitors'][mkey]['source_title']}")
+        elif action == "resume":
+            db["monitors"][mkey]["paused"] = False
+            add_log(f"▶️ Monitor resumed: {db['monitors'][mkey]['source_title']}")
+        elif action == "stop":
+            title = db["monitors"][mkey]["source_title"]
+            db["monitors"].pop(mkey, None)
+            add_log(f"🛑 Monitor stopped: {title}")
+        save_db()
+
+    if loop:
+        loop.call_soon_threadsafe(_mctrl)
+    else:
+        _mctrl()
+    return json.dumps({"ok": True, "msg": f"Monitor {action}d!"})
 
 
 def ui_get_state():
