@@ -1,1 +1,0 @@
-# tg-clone-app
