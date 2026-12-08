@@ -93,6 +93,36 @@ def load_db():
             print(f"DB load error: {e}")
 
 
+# ---------------- HARDWARE AES ACCELERATOR ----------------
+def patch_fast_aes():
+    try:
+        from com.tgclone.app import FastAes
+        from telethon.crypto import aes as tg_aes
+
+        test_key = b"0123456789abcdef0123456789abcdef"
+        test_iv = b"abcdef0123456789fedcba9876543210"
+        test_pt = b"HelloFastTG12345" * 4
+
+        ref_ct = tg_aes.AES.encrypt_ige(test_pt, test_key, test_iv)
+        fast_ct = bytes(FastAes.encryptIge(test_pt, test_key, test_iv))
+        fast_pt = bytes(FastAes.decryptIge(fast_ct, test_key, test_iv))
+
+        if fast_ct == ref_ct and fast_pt == test_pt:
+            def _enc(plain_text, key, iv):
+                return bytes(FastAes.encryptIge(bytes(plain_text), bytes(key), bytes(iv)))
+
+            def _dec(cipher_text, key, iv):
+                return bytes(FastAes.decryptIge(bytes(cipher_text), bytes(key), bytes(iv)))
+
+            tg_aes.AES.encrypt_ige = staticmethod(_enc)
+            tg_aes.AES.decrypt_ige = staticmethod(_dec)
+            add_log("⚡ Hardware AES Accelerator Active!")
+            return True
+    except Exception as e:
+        add_log(f"⚠️ FastAES fallback: {e}")
+    return False
+
+
 # ---------------- OFFLINE SIGNED KEY SYSTEM ----------------
 def generate_access_key(days_int):
     days = int(days_int)
@@ -224,6 +254,7 @@ async def get_dest_topic_id(source_id, dest_id, msg, topic_map):
 
 def make_progress_cb(prefix):
     last_t = [0]
+    start_t = [time.time()]
 
     async def cb(curr, tot):
         if pause_event and not pause_event.is_set():
@@ -235,7 +266,9 @@ def make_progress_cb(prefix):
             pct = (curr / tot * 100) if tot else 0
             c_mb = curr / (1024 * 1024)
             t_mb = tot / (1024 * 1024)
-            add_log(f"{prefix}: {pct:.1f}% ({c_mb:.1f}/{t_mb:.1f} MB)")
+            elapsed = max(0.1, now - start_t[0])
+            speed = c_mb / elapsed
+            add_log(f"{prefix}: {pct:.1f}% ({c_mb:.1f}/{t_mb:.1f} MB) ⚡ {speed:.2f} MB/s")
 
     return cb
 
@@ -278,16 +311,16 @@ async def copy_monitor_msg(mon, msg_id):
                     ext = getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")
                     file_path = os.path.join(TEMP_DIR, f"mon_{msg_id}_{int(time.time())}{ext}")
 
-                    add_log(f"📡 Monitor DL Msg {msg_id}...")
+                    dl_cb = make_progress_cb(f"📡 Mon DL {msg_id}")
                     if fresh.document:
                         with open(file_path, "wb") as out:
-                            await download_file(user_client, fresh.document, out)
+                            await download_file(user_client, fresh.document, out, progress_callback=dl_cb)
                     else:
-                        file_path = await user_client.download_media(fresh, file=file_path)
+                        file_path = await user_client.download_media(fresh, file=file_path, progress_callback=dl_cb)
 
-                    add_log(f"📡 Monitor UL Msg {msg_id}...")
+                    ul_cb = make_progress_cb(f"📡 Mon UL {msg_id}")
                     with open(file_path, "rb") as f:
-                        up = await upload_file(user_client, f, name=os.path.basename(file_path))
+                        up = await upload_file(user_client, f, name=os.path.basename(file_path), progress_callback=ul_cb)
 
                     await user_client.send_file(
                         dest_id, up, caption=fresh.text or "", supports_streaming=True, reply_to=reply_to_id
@@ -629,6 +662,7 @@ def init_engine(api_id_str, api_hash, admin_secret, db_path, temp_dir, download_
     DOWNLOAD_DIR = download_dir
     os.makedirs(TEMP_DIR, exist_ok=True)
     load_db()
+    patch_fast_aes()
 
     def thread_target():
         global loop, pause_event, monitor_queue, monitor_lock
