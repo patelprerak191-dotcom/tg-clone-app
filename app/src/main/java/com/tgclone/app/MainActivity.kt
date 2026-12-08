@@ -25,6 +25,7 @@ import android.view.View
 import android.widget.*
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
@@ -38,12 +39,16 @@ class MainActivity : Activity() {
     private lateinit var loginCard: LinearLayout
     private lateinit var dashboardCard: LinearLayout
     private lateinit var statusBanner: TextView
+    private lateinit var botStatusView: TextView
+    private lateinit var destStatusView: TextView
+    private lateinit var safeModeCheck: CheckBox
     private lateinit var logsView: TextView
     private lateinit var scanResultView: TextView
     private lateinit var monitorsContainer: LinearLayout
 
     private var selectedMode = "no_topics"
     private var lastStateHash = ""
+    private var updatingSafeCheck = false
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -169,8 +174,26 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(0, 12, 0, 8)
+            lp.setMargins(0, 10, 0, 8)
             layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeSmallBtn(text: String, bgHex: String, weight: Float = 1f, marginRight: Int = 0, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = 18f
+            }
+            setPadding(16, 20, 16, 20)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
+                setMargins(0, 8, marginRight, 8)
+            }
             setOnClickListener { onClick() }
         }
     }
@@ -180,7 +203,7 @@ class MainActivity : Activity() {
             hint = hintText
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 14f
             if (isPassword) {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
@@ -189,12 +212,12 @@ class MainActivity : Activity() {
                 cornerRadius = 18f
                 setStroke(2, Color.parseColor("#334155"))
             }
-            setPadding(28, 28, 28, 28)
+            setPadding(26, 24, 26, 24)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(0, 10, 0, 14)
+            lp.setMargins(0, 8, 0, 12)
             layoutParams = lp
         }
     }
@@ -203,9 +226,20 @@ class MainActivity : Activity() {
         return TextView(this).apply {
             text = txt
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, 12)
+            setPadding(0, 8, 0, 8)
+        }
+    }
+
+    private fun makeDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(Color.parseColor("#334155"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 2
+            ).apply {
+                setMargins(0, 22, 0, 18)
+            }
         }
     }
 
@@ -332,7 +366,107 @@ class MainActivity : Activity() {
 
         // 3. DASHBOARD CARD
         dashboardCard = makeCard().apply { visibility = View.GONE }
-        dashboardCard.addView(makeTitle("🎯 Select Mode & Paste Link"))
+
+        // --- HYBRID BOT & SAFE MODE ---
+        dashboardCard.addView(makeTitle("🤖 Hybrid Bot Uploader & Safe Mode"))
+        botStatusView = TextView(this).apply {
+            text = "⚪ No Bot Token (Direct Mode)"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        }
+        dashboardCard.addView(botStatusView)
+
+        val botTokenInput = makeInput("Paste @BotFather Token (123456:ABC...)")
+        dashboardCard.addView(botTokenInput)
+
+        val botRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        botRow.addView(makeSmallBtn("💾 Save Bot", "#059669", 1.5f, 12) {
+            toast("Connecting Bot...")
+            val tok = botTokenInput.text.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_bot_token", tok))
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    if (res.optBoolean("ok")) botTokenInput.setText("")
+                    refreshUiState()
+                }
+            }
+        })
+        botRow.addView(makeSmallBtn("✖️ Remove", "#475569", 1f, 0) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_clear_bot_token"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Removed"))
+                    refreshUiState()
+                }
+            }
+        })
+        dashboardCard.addView(botRow)
+
+        safeModeCheck = CheckBox(this).apply {
+            text = "🛡️ Safe Mode (2-3 Conn + 5m Auto Rest / 25 Videos)"
+            setTextColor(Color.parseColor("#FDE68A"))
+            textSize = 13f
+            isChecked = true
+            setPadding(8, 14, 8, 8)
+            setOnCheckedChangeListener { _, checked ->
+                if (!updatingSafeCheck) {
+                    executor.execute {
+                        val res = safeJson(pyCall("ui_set_safe_mode", checked.toString()))
+                        uiHandler.post { toast(res.optString("msg", "Updated")) }
+                    }
+                }
+            }
+        }
+        dashboardCard.addView(safeModeCheck)
+
+        dashboardCard.addView(makeDivider())
+
+        // --- TARGET GROUP SELECTOR ---
+        dashboardCard.addView(makeTitle("📂 Target Upload Group / Channel"))
+        destStatusView = TextView(this).apply {
+            text = "Target: Auto-Create New Channel"
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        }
+        dashboardCard.addView(destStatusView)
+
+        val destInput = makeInput("Target Group Link / ID / @user (Optional)")
+        dashboardCard.addView(destInput)
+
+        val destRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        destRow.addView(makeSmallBtn("📂 Pick Group", "#7C3AED", 1.2f, 10) {
+            showGroupPickerDialog()
+        })
+        destRow.addView(makeSmallBtn("✅ Set", "#2563EB", 0.9f, 10) {
+            toast("Verifying Group & Bot Admin...")
+            val raw = destInput.text.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_dest_group", raw))
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    refreshUiState()
+                }
+            }
+        })
+        destRow.addView(makeSmallBtn("✖️ Auto", "#475569", 0.8f, 0) {
+            destInput.setText("")
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_dest_group", ""))
+                uiHandler.post {
+                    toast(res.optString("msg", "Auto-Create Set"))
+                    refreshUiState()
+                }
+            }
+        })
+        dashboardCard.addView(destRow)
+
+        dashboardCard.addView(makeDivider())
+
+        // --- SOURCE LINK & MODE ---
+        dashboardCard.addView(makeTitle("🎯 Source Link & Action"))
 
         val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rOnly = RadioButton(this).apply {
@@ -363,8 +497,24 @@ class MainActivity : Activity() {
         }
         dashboardCard.addView(modeGroup)
 
-        val linkInput = makeInput("Paste link: https://t.me/c/...")
+        val linkInput = makeInput("Paste Source Link: https://t.me/c/...")
         dashboardCard.addView(linkInput)
+
+        // Single Video Buttons (Ek-Ek Video)
+        dashboardCard.addView(makeBtn("🚀 Single Video → Selected Group (Clean Bot)", "#0D9488") {
+            toast("Starting single video upload...")
+            executor.execute {
+                val res = safeJson(pyCall("ui_single_to_group", linkInput.text.toString()))
+                uiHandler.post { toast(res.optString("msg", "Done")) }
+            }
+        })
+
+        dashboardCard.addView(makeBtn("⬇️ Save Single Video to Phone (10s Cooldown)", "#0284C7") {
+            executor.execute {
+                val res = safeJson(pyCall("ui_single_download", linkInput.text.toString()))
+                uiHandler.post { toast(res.optString("msg", "Done")) }
+            }
+        })
 
         scanResultView = TextView(this).apply {
             setTextColor(Color.parseColor("#FBBF24"))
@@ -376,7 +526,7 @@ class MainActivity : Activity() {
 
         lateinit var confirmCloneBtn: Button
 
-        dashboardCard.addView(makeBtn("🔍 Scan & Preview Clone", "#2563EB") {
+        dashboardCard.addView(makeBtn("🔍 Scan & Preview Full Clone", "#2563EB") {
             toast("Scanning messages...")
             executor.execute {
                 val res = safeJson(pyCall("ui_scan_clone", selectedMode, linkInput.text.toString()))
@@ -417,67 +567,37 @@ class MainActivity : Activity() {
             }
         })
 
-        dashboardCard.addView(makeBtn("⬇️ Download Single Video (10s Cooldown)", "#0284C7") {
-            executor.execute {
-                val res = safeJson(pyCall("ui_single_download", linkInput.text.toString()))
-                uiHandler.post { toast(res.optString("msg", "Done")) }
-            }
-        })
-
         val ctrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 14, 0, 10)
         }
-        val bPause = Button(this).apply {
-            text = "⏸️ Pause"
-            setTextColor(Color.WHITE)
-            background = cardBg("#D97706")
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                executor.execute {
-                    val res = safeJson(pyCall("ui_task_control", "pause"))
-                    uiHandler.post {
-                        toast(res.optString("msg", "Paused"))
-                        refreshUiState()
-                    }
+        ctrlRow.addView(makeSmallBtn("⏸️ Pause", "#D97706", 1f, 10) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "pause"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Paused"))
+                    refreshUiState()
                 }
             }
-        }
-        val bResume = Button(this).apply {
-            text = "▶️ Resume"
-            setTextColor(Color.WHITE)
-            background = cardBg("#059669")
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(12, 0, 12, 0)
-            }
-            setOnClickListener {
-                executor.execute {
-                    val res = safeJson(pyCall("ui_task_control", "resume"))
-                    uiHandler.post {
-                        toast(res.optString("msg", "Resumed"))
-                        refreshUiState()
-                    }
+        })
+        ctrlRow.addView(makeSmallBtn("▶️ Resume", "#059669", 1f, 10) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "resume"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Resumed"))
+                    refreshUiState()
                 }
             }
-        }
-        val bStop = Button(this).apply {
-            text = "🛑 Stop"
-            setTextColor(Color.WHITE)
-            background = cardBg("#DC2626")
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                executor.execute {
-                    val res = safeJson(pyCall("ui_task_control", "stop"))
-                    uiHandler.post {
-                        toast(res.optString("msg", "Stopped"))
-                        refreshUiState()
-                    }
+        })
+        ctrlRow.addView(makeSmallBtn("🛑 Stop", "#DC2626", 1f, 0) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "stop"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Stopped"))
+                    refreshUiState()
                 }
             }
-        }
-        ctrlRow.addView(bPause)
-        ctrlRow.addView(bResume)
-        ctrlRow.addView(bStop)
+        })
         dashboardCard.addView(ctrlRow)
 
         dashboardCard.addView(makeBtn("🔓 Logout Telegram Account", "#475569") {
@@ -512,6 +632,49 @@ class MainActivity : Activity() {
 
         scroll.addView(root)
         setContentView(scroll)
+    }
+
+    private fun showGroupPickerDialog() {
+        toast("Loading your groups & channels...")
+        executor.execute {
+            val res = safeJson(pyCall("ui_get_dialogs"))
+            uiHandler.post {
+                if (!res.optBoolean("ok")) {
+                    toast(res.optString("msg", "Could not load groups"))
+                    return@post
+                }
+                val chats: JSONArray = res.optJSONArray("chats") ?: JSONArray()
+                if (chats.length() == 0) {
+                    toast("No groups/channels found!")
+                    return@post
+                }
+                val titles = Array<CharSequence>(chats.length()) { i ->
+                    chats.getJSONObject(i).optString("title", "Unknown")
+                }
+                val ids = Array(chats.length()) { i ->
+                    chats.getJSONObject(i).optString("id", "")
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("📂 Select Target Group / Channel")
+                    .setItems(titles) { _, which ->
+                        val chosenId = ids[which]
+                        toast("Verifying Bot Admin...")
+                        executor.execute {
+                            val sres = safeJson(pyCall("ui_set_dest_group", chosenId))
+                            uiHandler.post {
+                                AlertDialog.Builder(this)
+                                    .setTitle("Target Group Status")
+                                    .setMessage(sres.optString("msg", "Done"))
+                                    .setPositiveButton("OK", null)
+                                    .show()
+                                refreshUiState()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
     }
 
     private fun showAdminKeyGenDialog() {
@@ -579,7 +742,16 @@ class MainActivity : Activity() {
                     val licensed = obj.optBoolean("licensed")
                     val loggedIn = obj.optBoolean("logged_in")
                     statusBanner.text = obj.optString("status", "Running...")
+                    botStatusView.text = obj.optString("bot_label", "⚪ No Bot Token")
+                    destStatusView.text = "Target: " + obj.optString("dest_label", "Auto-Create New Channel")
                     logsView.text = obj.optString("logs", "")
+
+                    val safeOn = obj.optBoolean("safe_mode", true)
+                    if (safeModeCheck.isChecked != safeOn) {
+                        updatingSafeCheck = true
+                        safeModeCheck.isChecked = safeOn
+                        updatingSafeCheck = false
+                    }
 
                     activationCard.visibility = if (!licensed) View.VISIBLE else View.GONE
                     loginCard.visibility = if (licensed && !loggedIn) View.VISIBLE else View.GONE
@@ -617,38 +789,30 @@ class MainActivity : Activity() {
                                     textSize = 14f
                                 })
                                 val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                                val toggleBtn = Button(this).apply {
-                                    text = if (paused) "▶️ Resume" else "⏸️ Pause"
-                                    setTextColor(Color.WHITE)
-                                    background = cardBg(if (paused) "#059669" else "#D97706")
-                                    setOnClickListener {
-                                        executor.execute {
-                                            val res = safeJson(
-                                                pyCall("ui_monitor_control", mkey, if (paused) "resume" else "pause")
-                                            )
-                                            uiHandler.post {
-                                                toast(res.optString("msg", "Updated"))
-                                                refreshUiState()
-                                            }
+                                btns.addView(makeSmallBtn(
+                                    if (paused) "▶️ Resume" else "⏸️ Pause",
+                                    if (paused) "#059669" else "#D97706",
+                                    1f, 10
+                                ) {
+                                    executor.execute {
+                                        val res = safeJson(
+                                            pyCall("ui_monitor_control", mkey, if (paused) "resume" else "pause")
+                                        )
+                                        uiHandler.post {
+                                            toast(res.optString("msg", "Updated"))
+                                            refreshUiState()
                                         }
                                     }
-                                }
-                                val stopBtn = Button(this).apply {
-                                    text = "🛑 Stop"
-                                    setTextColor(Color.WHITE)
-                                    background = cardBg("#DC2626")
-                                    setOnClickListener {
-                                        executor.execute {
-                                            val res = safeJson(pyCall("ui_monitor_control", mkey, "stop"))
-                                            uiHandler.post {
-                                                toast(res.optString("msg", "Stopped"))
-                                                refreshUiState()
-                                            }
+                                })
+                                btns.addView(makeSmallBtn("🛑 Stop", "#DC2626", 1f, 0) {
+                                    executor.execute {
+                                        val res = safeJson(pyCall("ui_monitor_control", mkey, "stop"))
+                                        uiHandler.post {
+                                            toast(res.optString("msg", "Stopped"))
+                                            refreshUiState()
                                         }
                                     }
-                                }
-                                btns.addView(toggleBtn)
-                                btns.addView(stopBtn)
+                                })
                                 row.addView(btns)
                                 monitorsContainer.addView(row)
                             }
