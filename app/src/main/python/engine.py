@@ -14,9 +14,10 @@ from telethon.tl.functions.channels import (
     CreateChannelRequest,
     ToggleForumRequest,
     GetForumTopicsRequest,
-    CreateForumTopicRequest
+    CreateForumTopicRequest,
+    EditAdminRequest
 )
-from telethon.tl.types import MessageMediaWebPage
+from telethon.tl.types import MessageMediaWebPage, ChatAdminRights
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
@@ -24,9 +25,10 @@ from telethon.errors import (
     PasswordHashInvalidError,
     FloodWaitError
 )
-from FastTelethon import download_file, upload_file
+from FastTelethon import download_file, upload_file, get_flood_wait_seconds
 
 LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(?:(\d+)/)?(\d+)")
+PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)")
 
 API_ID = 0
 API_HASH = ""
@@ -37,6 +39,7 @@ DOWNLOAD_DIR = ""
 
 loop = None
 user_client = None
+bot_client = None
 login_client = None
 login_phone = ""
 login_hash = ""
@@ -55,6 +58,11 @@ logs = []
 db = {
     "license": None,
     "session": None,
+    "bot_token": None,
+    "bot_session": None,
+    "bot_username": None,
+    "safe_mode": True,
+    "dest_chat": None,
     "clone_job": None,
     "monitors": {}
 }
@@ -91,6 +99,10 @@ def load_db():
                 db.update(loaded)
         except Exception as e:
             print(f"DB load error: {e}")
+
+
+def is_safe_mode():
+    return bool(db.get("safe_mode", True))
 
 
 # ---------------- HARDWARE AES ACCELERATOR ----------------
@@ -176,6 +188,130 @@ def verify_admin_secret(secret_input):
     return hmac.compare_digest((secret_input or "").strip(), ADMIN_SECRET)
 
 
+# ---------------- LINK PARSER ----------------
+async def parse_msg_link(link):
+    s = (link or "").strip()
+    m = LINK_PATTERN.search(s)
+    if m:
+        chat_id = int(f"-100{m.group(1)}")
+        topic_id = int(m.group(2)) if m.group(2) else None
+        msg_id = int(m.group(3))
+        return chat_id, topic_id, msg_id
+    pm = PUBLIC_LINK_PATTERN.search(s)
+    if pm and pm.group(1).lower() != "c":
+        ent = await user_client.get_entity(pm.group(1))
+        chat_id = int(f"-100{ent.id}") if hasattr(ent, "broadcast") or hasattr(ent, "megagroup") else ent.id
+        return chat_id, None, int(pm.group(2))
+    return None, None, None
+
+
+# ---------------- BOT CLIENT & ADMIN VERIFICATION ----------------
+async def connect_saved_bot():
+    global bot_client
+    token = db.get("bot_token")
+    if not token:
+        return False
+    try:
+        if bot_client:
+            try:
+                await bot_client.disconnect()
+            except Exception:
+                pass
+            bot_client = None
+
+        sess_str = db.get("bot_session") or ""
+        bot_client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
+        await bot_client.start(bot_token=token)
+        bme = await bot_client.get_me()
+        db["bot_session"] = bot_client.session.save()
+        db["bot_username"] = bme.username or str(bme.id)
+        save_db()
+
+        @bot_client.on(events.NewMessage())
+        async def _cache_entity(event):
+            pass
+
+        add_log(f"🤖 Bot Connected: @{db['bot_username']}")
+        return True
+    except Exception as e:
+        add_log(f"⚠️ Bot connect failed: {e}")
+        bot_client = None
+        return False
+
+
+async def ensure_bot_connected():
+    if not db.get("bot_token"):
+        return False
+    if not bot_client:
+        return await connect_saved_bot()
+    if not bot_client.is_connected():
+        try:
+            await bot_client.connect()
+        except Exception:
+            return await connect_saved_bot()
+    return True
+
+
+async def ensure_bot_admin_in_chat(dest_id):
+    if not await ensure_bot_connected():
+        return False, "Bot Token set nahi hai"
+    try:
+        bme = await bot_client.get_me()
+        try:
+            await bot_client.get_input_entity(dest_id)
+        except Exception:
+            try:
+                ent = await user_client.get_entity(dest_id)
+                if getattr(ent, "username", None):
+                    await bot_client.get_input_entity(ent.username)
+                else:
+                    ping = await user_client.send_message(dest_id, ".")
+                    await asyncio.sleep(1.5)
+                    try:
+                        await user_client.delete_messages(dest_id, [ping.id])
+                    except Exception:
+                        pass
+                    await bot_client.get_input_entity(dest_id)
+            except Exception:
+                pass
+
+        perms = await user_client.get_permissions(dest_id, bme.id)
+        if not perms.is_admin:
+            return False, f"@{bme.username} is group me Admin nahi hai! Pehle Admin banayein (Post + Delete permission ke sath)."
+
+        db["bot_session"] = bot_client.session.save()
+        save_db()
+        return True, f"🤖 Bot @{bme.username} Admin Verified!"
+    except Exception as e:
+        return False, f"Bot admin check error: {e}"
+
+
+async def try_promote_bot_in_new_chat(dest_id):
+    if not await ensure_bot_connected():
+        return False
+    try:
+        bme = await bot_client.get_me()
+        rights = ChatAdminRights(
+            post_messages=True,
+            edit_messages=True,
+            delete_messages=True,
+            manage_topics=True,
+            invite_users=True
+        )
+        await user_client(EditAdminRequest(
+            channel=dest_id,
+            user_id=bme.username or bme.id,
+            admin_rights=rights,
+            rank="Uploader"
+        ))
+        await asyncio.sleep(1.5)
+        ok, _ = await ensure_bot_admin_in_chat(dest_id)
+        return ok
+    except Exception as e:
+        add_log(f"ℹ️ Bot auto-admin skipped: {e}")
+        return False
+
+
 # ---------------- FORUM / TOPIC HELPERS ----------------
 def get_msg_topic_id(msg):
     if getattr(msg, "reply_to", None) and getattr(msg.reply_to, "forum_topic", False):
@@ -183,28 +319,31 @@ def get_msg_topic_id(msg):
     return 1
 
 
-async def create_forum_and_topics(source_id, new_title, orig_title):
-    created = await user_client(CreateChannelRequest(
-        title=new_title,
-        about=f"Auto backup of {orig_title}",
-        megagroup=True
-    ))
-    dest_chat = created.chats[0]
-    dest_id = int(f"-100{dest_chat.id}")
-
-    await user_client(ToggleForumRequest(channel=dest_chat, enabled=True))
-    await asyncio.sleep(2)
-
+async def sync_topics_to_forum(source_id, dest_id):
     topic_map = {"1": 1}
     try:
+        existing_dest = {}
+        try:
+            d_res = await user_client(GetForumTopicsRequest(
+                channel=dest_id, offset_date=0, offset_id=0, offset_topic=0, limit=100
+            ))
+            for dt in d_res.topics:
+                existing_dest[dt.title.strip().lower()] = dt.id
+        except Exception:
+            pass
+
         res = await user_client(GetForumTopicsRequest(
             channel=source_id, offset_date=0, offset_id=0, offset_topic=0, limit=100
         ))
         for t in reversed(res.topics):
             if t.id == 1:
                 continue
+            key_title = t.title.strip().lower()
+            if key_title in existing_dest:
+                topic_map[str(t.id)] = existing_dest[key_title]
+                continue
             try:
-                upd = await user_client(CreateForumTopicRequest(channel=dest_chat, title=t.title))
+                upd = await user_client(CreateForumTopicRequest(channel=dest_id, title=t.title))
                 new_tid = 1
                 for u in upd.updates:
                     if hasattr(u, "message") and hasattr(u.message, "id"):
@@ -219,7 +358,21 @@ async def create_forum_and_topics(source_id, new_title, orig_title):
                 add_log(f"⚠️ Topic create warn: {e}")
     except Exception as e:
         add_log(f"⚠️ Topics fetch warn: {e}")
+    return topic_map
 
+
+async def create_forum_and_topics(source_id, new_title, orig_title):
+    created = await user_client(CreateChannelRequest(
+        title=new_title,
+        about=f"Auto backup of {orig_title}",
+        megagroup=True
+    ))
+    dest_chat = created.chats[0]
+    dest_id = int(f"-100{dest_chat.id}")
+
+    await user_client(ToggleForumRequest(channel=dest_chat, enabled=True))
+    await asyncio.sleep(2)
+    topic_map = await sync_topics_to_forum(source_id, dest_id)
     return dest_id, topic_map
 
 
@@ -252,25 +405,44 @@ async def get_dest_topic_id(source_id, dest_id, msg, topic_map):
         return 1
 
 
-def make_progress_cb(prefix):
-    last_t = [0]
+def make_progress_cb(prefix, group_updater=None):
+    last_t = [0.0]
+    last_g = [0.0]
     start_t = [time.time()]
 
     async def cb(curr, tot):
         if pause_event and not pause_event.is_set():
             add_log(f"⏸️ PAUSED ({prefix})")
+            if group_updater:
+                await group_updater(f"⏸️ **PAUSED**\n{prefix}")
             await pause_event.wait()
         now = time.time()
+        pct = (curr / tot * 100) if tot else 0
+        c_mb = curr / (1024 * 1024)
+        t_mb = tot / (1024 * 1024)
+        elapsed = max(0.1, now - start_t[0])
+        speed = c_mb / elapsed
         if now - last_t[0] >= 2 or curr == tot:
             last_t[0] = now
-            pct = (curr / tot * 100) if tot else 0
-            c_mb = curr / (1024 * 1024)
-            t_mb = tot / (1024 * 1024)
-            elapsed = max(0.1, now - start_t[0])
-            speed = c_mb / elapsed
             add_log(f"{prefix}: {pct:.1f}% ({c_mb:.1f}/{t_mb:.1f} MB) ⚡ {speed:.2f} MB/s")
+        if group_updater and (now - last_g[0] >= 5 or curr == tot):
+            last_g[0] = now
+            filled = int(pct // 10)
+            bar = "█" * filled + "░" * (10 - filled)
+            txt = (
+                f"{prefix}\n"
+                f"[{bar}] {pct:.1f}%\n"
+                f"📦 {c_mb:.1f} / {t_mb:.1f} MB | ⚡ {speed:.2f} MB/s"
+            )
+            await group_updater(txt)
 
     return cb
+
+
+def make_wait_cb():
+    def _w(sec):
+        add_log(f"⏳ TG Free Limit Wait: {sec}s (No skip, resuming...)")
+    return _w
 
 
 async def ensure_user_connected():
@@ -285,12 +457,117 @@ async def ensure_user_connected():
     return bool(user_client and await user_client.is_user_authorized())
 
 
+async def delete_temp_status(uploader, dest_id, status_msg):
+    if not status_msg:
+        return
+    try:
+        await uploader.delete_messages(dest_id, [status_msg.id])
+        return
+    except Exception:
+        pass
+    try:
+        if user_client and user_client.is_connected():
+            await user_client.delete_messages(dest_id, [status_msg.id])
+    except Exception:
+        pass
+
+
+# ---------------- UNIFIED HYBRID MEDIA TRANSFER ----------------
+async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_bot, label, temp_prefix="vid"):
+    fresh = await user_client.get_messages(source_id, ids=msg_id)
+    if not fresh or fresh.action:
+        return "empty"
+
+    uploader = user_client
+    if use_bot and await ensure_bot_connected():
+        try:
+            await bot_client.get_input_entity(dest_id)
+            uploader = bot_client
+        except Exception:
+            ok, _ = await ensure_bot_admin_in_chat(dest_id)
+            if ok:
+                uploader = bot_client
+
+    safe = is_safe_mode()
+    is_media = bool(fresh.media and not isinstance(fresh.media, MessageMediaWebPage))
+
+    if is_media and (fresh.document or fresh.photo):
+        file_path = None
+        status_msg = None
+        try:
+            try:
+                status_msg = await uploader.send_message(
+                    dest_id,
+                    f"⏳ Starting {label}...",
+                    reply_to=reply_to_id
+                )
+            except Exception:
+                status_msg = None
+
+            async def update_group_status(text):
+                if not status_msg:
+                    return
+                try:
+                    await uploader.edit_message(dest_id, status_msg.id, text)
+                except Exception:
+                    pass
+
+            ext = getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")
+            file_path = os.path.join(TEMP_DIR, f"{temp_prefix}_{fresh.id}_{int(time.time())}{ext}")
+
+            dl_cb = make_progress_cb(f"⬇️ {label} DL", update_group_status)
+            if fresh.document:
+                with open(file_path, "wb") as out:
+                    await download_file(
+                        user_client, fresh.document, out,
+                        progress_callback=dl_cb,
+                        wait_callback=make_wait_cb(),
+                        safe_mode=safe
+                    )
+            else:
+                file_path = await user_client.download_media(fresh, file=file_path, progress_callback=dl_cb)
+
+            ul_prefix = f"🤖⬆️ {label} UL" if uploader is bot_client else f"⬆️ {label} UL"
+            ul_cb = make_progress_cb(ul_prefix, update_group_status)
+            with open(file_path, "rb") as f:
+                up = await upload_file(
+                    uploader, f, name=os.path.basename(file_path),
+                    progress_callback=ul_cb,
+                    wait_callback=make_wait_cb(),
+                    safe_mode=safe
+                )
+
+            await update_group_status(f"📤 Finalizing {label}...")
+            await uploader.send_file(
+                dest_id,
+                up,
+                caption=fresh.text or "",
+                supports_streaming=True,
+                reply_to=reply_to_id
+            )
+            return "media"
+        finally:
+            if file_path and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+            await delete_temp_status(uploader, dest_id, status_msg)
+
+    elif fresh.text:
+        await uploader.send_message(dest_id, fresh.text, reply_to=reply_to_id)
+        return "text"
+
+    return "empty"
+
+
 # ---------------- 24/7 MONITOR WORKERS ----------------
 async def copy_monitor_msg(mon, msg_id):
     source_id = mon["source_id"]
     dest_id = mon["dest_id"]
     mode = mon.get("mode", "no_topics")
-    file_path = None
+    use_bot = bool(mon.get("use_bot", False))
+    dest_topic = mon.get("dest_topic_id")
     retries = 0
 
     while retries < 3:
@@ -301,37 +578,17 @@ async def copy_monitor_msg(mon, msg_id):
             if not fresh or fresh.action:
                 return True
 
-            reply_to_id = None
-            if mode == "all_topics":
+            reply_to_id = dest_topic
+            if mode == "all_topics" and mon.get("dest_is_forum", True):
                 reply_to_id = await get_dest_topic_id(source_id, dest_id, fresh, mon.setdefault("topic_map", {"1": 1}))
 
-            is_media = bool(fresh.media and not isinstance(fresh.media, MessageMediaWebPage))
-            if is_media:
-                if fresh.document or fresh.photo:
-                    ext = getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")
-                    file_path = os.path.join(TEMP_DIR, f"mon_{msg_id}_{int(time.time())}{ext}")
-
-                    dl_cb = make_progress_cb(f"📡 Mon DL {msg_id}")
-                    if fresh.document:
-                        with open(file_path, "wb") as out:
-                            await download_file(user_client, fresh.document, out, progress_callback=dl_cb)
-                    else:
-                        file_path = await user_client.download_media(fresh, file=file_path, progress_callback=dl_cb)
-
-                    ul_cb = make_progress_cb(f"📡 Mon UL {msg_id}")
-                    with open(file_path, "rb") as f:
-                        up = await upload_file(user_client, f, name=os.path.basename(file_path), progress_callback=ul_cb)
-
-                    await user_client.send_file(
-                        dest_id, up, caption=fresh.text or "", supports_streaming=True, reply_to=reply_to_id
-                    )
-                    add_log(f"✅ Monitor Copied Msg {msg_id}")
-                    await asyncio.sleep(random.randint(10, 18))
-                elif fresh.text:
-                    await user_client.send_message(dest_id, fresh.text, reply_to=reply_to_id)
-                    await asyncio.sleep(random.randint(2, 4))
-            elif fresh.text:
-                await user_client.send_message(dest_id, fresh.text, reply_to=reply_to_id)
+            kind = await transfer_single_message(
+                source_id, msg_id, dest_id, reply_to_id, use_bot, f"Mon #{msg_id}", "mon"
+            )
+            if kind == "media":
+                add_log(f"✅ Monitor Copied Msg {msg_id}")
+                await asyncio.sleep(random.randint(12, 20))
+            elif kind == "text":
                 await asyncio.sleep(random.randint(2, 4))
             return True
 
@@ -339,13 +596,14 @@ async def copy_monitor_msg(mon, msg_id):
             add_log(f"🛡️ FloodWait: waiting {fw.seconds + 5}s")
             await asyncio.sleep(fw.seconds + 5)
         except Exception as e:
+            wait_s = get_flood_wait_seconds(e)
+            if wait_s is not None:
+                add_log(f"🛡️ TG Limit Wait: {wait_s + 2}s...")
+                await asyncio.sleep(wait_s + 2)
+                continue
             retries += 1
             add_log(f"⚠️ Monitor retry {retries}/3: {e}")
             await asyncio.sleep(5)
-        finally:
-            if file_path and os.path.exists(file_path):
-                os.remove(file_path)
-                file_path = None
     return False
 
 
@@ -435,7 +693,17 @@ async def monitor_live_worker():
         monitor_queue.task_done()
 
 
-# ---------------- CLONER & SINGLE DOWNLOAD ----------------
+# ---------------- CLONER & SINGLE DOWNLOADS ----------------
+async def safe_rest(seconds):
+    for rem in range(seconds, 0, -1):
+        if pause_event and not pause_event.is_set():
+            add_log("⏸️ Paused during Safe Mode rest")
+            await pause_event.wait()
+        if rem % 30 == 0 or rem <= 5:
+            add_log(f"🛡️ Safe Mode Rest: {rem}s remaining...")
+        await asyncio.sleep(1)
+
+
 async def run_clone_task():
     global current_task
     pause_event.set()
@@ -453,11 +721,16 @@ async def run_clone_task():
     dest_title = job["dest_title"]
     mode = job.get("mode", "no_topics")
     topic_id = job.get("topic_id")
+    dest_topic = job.get("dest_topic_id")
+    use_bot = bool(job.get("use_bot", False))
+    dest_is_forum = bool(job.get("dest_is_forum", mode == "all_topics"))
     last_id = job.get("last_msg_id", 0)
     copied = job.get("copied_count", 0)
     total = job.get("total_count", "?")
+    media_since_rest = 0
 
-    add_log(f"📦 Cloning {dest_title} ({copied}/{total})...")
+    tag = "🤖 Hybrid Bot" if use_bot else "👤 Direct"
+    add_log(f"📦 Cloning -> {dest_title} [{tag}] ({copied}/{total})")
     kwargs = {"min_id": last_id, "reverse": True}
     if mode == "only_topic" and topic_id:
         kwargs["reply_to"] = topic_id
@@ -472,9 +745,9 @@ async def run_clone_task():
                 job["last_msg_id"] = msg.id
                 continue
 
-            file_path = None
             retries = 0
             gap = 0
+            kind = "empty"
 
             while True:
                 try:
@@ -486,46 +759,21 @@ async def run_clone_task():
                         job["last_msg_id"] = msg.id
                         break
 
-                    reply_to_id = None
-                    if mode == "all_topics":
+                    reply_to_id = dest_topic
+                    if mode == "all_topics" and dest_is_forum:
                         reply_to_id = await get_dest_topic_id(src_id, dest_id, fresh, job.setdefault("topic_map", {"1": 1}))
 
-                    is_media = bool(fresh.media and not isinstance(fresh.media, MessageMediaWebPage))
-                    if is_media:
-                        if fresh.document or fresh.photo:
-                            ext = getattr(fresh.file, "ext", None) or (".jpg" if fresh.photo else ".mp4")
-                            file_path = os.path.join(TEMP_DIR, f"cln_{fresh.id}_{int(time.time())}{ext}")
-
-                            dl_cb = make_progress_cb(f"⬇️ [{copied+1}/{total}] DL")
-                            if fresh.document:
-                                with open(file_path, "wb") as out:
-                                    await download_file(user_client, fresh.document, out, progress_callback=dl_cb)
-                            else:
-                                file_path = await user_client.download_media(fresh, file=file_path, progress_callback=dl_cb)
-
-                            ul_cb = make_progress_cb(f"⬆️ [{copied+1}/{total}] UL")
-                            with open(file_path, "rb") as f:
-                                up = await upload_file(user_client, f, name=os.path.basename(file_path), progress_callback=ul_cb)
-
-                            await user_client.send_file(
-                                dest_id, up, caption=fresh.text or "", supports_streaming=True, reply_to=reply_to_id
-                            )
-                            gap = random.randint(15, 25)
-                        elif fresh.text:
-                            await user_client.send_message(dest_id, fresh.text, reply_to=reply_to_id)
-                            gap = random.randint(3, 5)
-                        else:
-                            job["last_msg_id"] = fresh.id
-                            save_db()
-                            break
-                    elif fresh.text:
-                        await user_client.send_message(dest_id, fresh.text, reply_to=reply_to_id)
+                    kind = await transfer_single_message(
+                        src_id, fresh.id, dest_id, reply_to_id, use_bot, f"[{copied+1}/{total}]", "cln"
+                    )
+                    if kind == "media":
+                        gap = random.randint(15, 25)
+                        copied += 1
+                        media_since_rest += 1
+                    elif kind == "text":
                         gap = random.randint(3, 5)
-                    else:
-                        job["last_msg_id"] = fresh.id
-                        break
+                        copied += 1
 
-                    copied += 1
                     job["last_msg_id"] = fresh.id
                     job["copied_count"] = copied
                     save_db()
@@ -537,6 +785,11 @@ async def run_clone_task():
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    wait_s = get_flood_wait_seconds(e)
+                    if wait_s is not None:
+                        add_log(f"🛡️ TG Limit Wait: {wait_s + 2}s...")
+                        await asyncio.sleep(wait_s + 2)
+                        continue
                     retries += 1
                     if retries < 3:
                         add_log(f"⚠️ Retry {retries}/3 (Msg {msg.id}): {e}")
@@ -547,18 +800,18 @@ async def run_clone_task():
                         save_db()
                         gap = 5
                         break
-                finally:
-                    if file_path and os.path.exists(file_path):
-                        os.remove(file_path)
-                        file_path = None
 
-            if gap > 0:
+            if is_safe_mode() and media_since_rest >= 25:
+                media_since_rest = 0
+                add_log("🛡️ Safe Mode: 25 videos done! 5-min auto rest...")
+                await safe_rest(300)
+            elif gap > 0:
                 add_log(f"✅ Copied {copied}/{total} | Gap {gap}s...")
                 await asyncio.sleep(gap)
 
         db["clone_job"] = None
         save_db()
-        add_log(f"🎉 Clone Complete! Total {copied}/{total} copied to {dest_title}")
+        add_log(f"🎉 Clone Complete! Total {copied}/{total} -> {dest_title}")
     except asyncio.CancelledError:
         add_log(f"🛑 Clone Stopped at {copied}/{total} (Progress Saved! Tap Resume anytime)")
     except Exception as e:
@@ -591,10 +844,15 @@ async def run_single_download(chat_id, msg_id):
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
             ext = getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")
             out_path = os.path.join(DOWNLOAD_DIR, f"TG_{msg_id}_{int(time.time())}{ext}")
-            dl_cb = make_progress_cb("⬇️ Downloading")
+            dl_cb = make_progress_cb("⬇️ Phone DL")
             if msg.document:
                 with open(out_path, "wb") as out:
-                    await download_file(user_client, msg.document, out, progress_callback=dl_cb)
+                    await download_file(
+                        user_client, msg.document, out,
+                        progress_callback=dl_cb,
+                        wait_callback=make_wait_cb(),
+                        safe_mode=is_safe_mode()
+                    )
             else:
                 out_path = await user_client.download_media(msg, file=out_path, progress_callback=dl_cb)
             add_log(f"✅ Saved to Download/TGClone: {os.path.basename(out_path)}")
@@ -604,6 +862,51 @@ async def run_single_download(chat_id, msg_id):
         add_log("🛑 Single download cancelled.")
     except Exception as e:
         add_log(f"❌ Download error: {e}")
+    finally:
+        last_finish_time = time.time()
+        current_task = None
+
+
+async def run_single_to_group(src_id, msg_id):
+    global current_task, last_finish_time
+    pause_event.set()
+    try:
+        if not await ensure_user_connected():
+            add_log("❌ Not logged in! Please login first.")
+            return
+
+        dest = db.get("dest_chat")
+        if not dest:
+            add_log("❌ Pehle Target Group select karein!")
+            return
+
+        dest_id = dest["id"]
+        dest_topic = dest.get("topic_id")
+        use_bot = False
+        if db.get("bot_token"):
+            ok, bmsg = await ensure_bot_admin_in_chat(dest_id)
+            if ok:
+                use_bot = True
+            else:
+                add_log(f"⚠️ {bmsg} (Using direct upload)")
+
+        elapsed = time.time() - last_finish_time
+        if last_finish_time > 0 and elapsed < 10:
+            w = int(10 - elapsed) + 1
+            add_log(f"⏳ Security Cooldown: {w}s...")
+            await asyncio.sleep(w)
+
+        kind = await transfer_single_message(
+            src_id, msg_id, dest_id, dest_topic, use_bot, f"Single #{msg_id}", "sng"
+        )
+        if kind != "empty":
+            add_log(f"✅ Single video uploaded to {dest['title']} (Progress msg deleted!)")
+        else:
+            add_log("❌ Message khali hai ya nahi mila.")
+    except asyncio.CancelledError:
+        add_log("🛑 Single upload cancelled.")
+    except Exception as e:
+        add_log(f"❌ Single upload error: {e}")
     finally:
         last_finish_time = time.time()
         current_task = None
@@ -641,6 +944,9 @@ async def connect_saved_session():
 
         me = await user_client.get_me()
         add_log(f"🟢 Connected as {me.first_name} (24/7 Active)")
+
+        if db.get("bot_token"):
+            await connect_saved_bot()
 
         if db.get("clone_job") and db["clone_job"].get("active") and is_licensed():
             global current_task
@@ -781,29 +1087,173 @@ def ui_logout():
         return json.dumps({"ok": True, "msg": f"Logged out ({e})"})
 
 
+def ui_set_bot_token(token):
+    tok = (token or "").strip()
+    if not tok or ":" not in tok:
+        return json.dumps({"ok": False, "msg": "Sahi Bot Token dalein (@BotFather se mila hua)!"})
+
+    async def _task():
+        db["bot_token"] = tok
+        db["bot_session"] = None
+        db["bot_username"] = None
+        save_db()
+        ok = await connect_saved_bot()
+        if not ok:
+            db["bot_token"] = None
+            save_db()
+            return {"ok": False, "msg": "Invalid Bot Token! Connect nahi hua."}
+        return {"ok": True, "msg": f"🤖 Bot @{db['bot_username']} Connected!"}
+
+    try:
+        return json.dumps(run_coro(_task(), 25))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_clear_bot_token():
+    async def _task():
+        global bot_client
+        if bot_client:
+            try:
+                await bot_client.disconnect()
+            except Exception:
+                pass
+            bot_client = None
+        db["bot_token"] = None
+        db["bot_session"] = None
+        db["bot_username"] = None
+        save_db()
+        add_log("🤖 Bot Token removed (Direct Upload active)")
+        return {"ok": True, "msg": "Bot removed!"}
+
+    try:
+        return json.dumps(run_coro(_task(), 10))
+    except Exception:
+        db["bot_token"] = None
+        save_db()
+        return json.dumps({"ok": True, "msg": "Bot removed!"})
+
+
+def ui_set_safe_mode(enabled_str):
+    val = str(enabled_str).lower() in ("true", "1", "yes")
+    db["safe_mode"] = val
+    save_db()
+    add_log("🛡️ Safe Mode ON (2-3 conn + 5m auto-rest)" if val else "⚡ Turbo Mode ON (High speed)")
+    return json.dumps({"ok": True, "msg": "Safe Mode ON" if val else "Turbo Mode ON"})
+
+
+def ui_get_dialogs():
+    async def _task():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!", "chats": []}
+        chats = []
+        async for d in user_client.iter_dialogs(limit=80):
+            if d.is_group or d.is_channel:
+                chats.append({"id": str(d.id), "title": d.name or str(d.id)})
+        return {"ok": True, "chats": chats}
+
+    try:
+        return json.dumps(run_coro(_task(), 30))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e), "chats": []})
+
+
+def ui_set_dest_group(dest_input):
+    raw = (dest_input or "").strip()
+    if not raw:
+        db["dest_chat"] = None
+        save_db()
+        add_log("📂 Target Group cleared (Auto-create mode)")
+        return json.dumps({"ok": True, "msg": "Auto-create mode set!"})
+
+    async def _task():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!"}
+        dest_id = None
+        dest_topic = None
+        m = LINK_PATTERN.search(raw)
+        if m:
+            dest_id = int(f"-100{m.group(1)}")
+            dest_topic = int(m.group(2)) if m.group(2) else None
+        elif re.fullmatch(r"-?\d+", raw):
+            dest_id = int(raw)
+        else:
+            clean = raw.replace("https://t.me/", "").replace("http://t.me/", "").strip("/@")
+            ent = await user_client.get_entity(clean)
+            dest_id = int(f"-100{ent.id}") if (hasattr(ent, "broadcast") or hasattr(ent, "megagroup")) else ent.id
+
+        ent = await user_client.get_entity(dest_id)
+        title = getattr(ent, "title", str(dest_id))
+        is_forum = bool(getattr(ent, "forum", False))
+
+        bot_ok = False
+        bot_note = "No Bot set (Direct Upload)"
+        if db.get("bot_token"):
+            bot_ok, bot_note = await ensure_bot_admin_in_chat(dest_id)
+
+        db["dest_chat"] = {
+            "id": dest_id,
+            "title": title,
+            "topic_id": dest_topic,
+            "is_forum": is_forum,
+            "bot_admin": bot_ok
+        }
+        save_db()
+        add_log(f"🎯 Target Group: {title} | {bot_note}")
+        return {"ok": True, "msg": f"Selected: {title}\n{bot_note}"}
+
+    try:
+        return json.dumps(run_coro(_task(), 30))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": f"Group error: {e}"})
+
+
 def ui_single_download(link):
-    match = LINK_PATTERN.search(link or "")
-    if not match:
-        return json.dumps({"ok": False, "msg": "Invalid link! Use https://t.me/c/..."})
     if (current_task and not current_task.done()) or monitor_busy:
         return json.dumps({"ok": False, "msg": "Another task is running!"})
 
-    chat_id = int(f"-100{match.group(1)}")
-    msg_id = int(match.group(3))
-
-    def _start():
+    async def _prep():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!"}
+        chat_id, _, msg_id = await parse_msg_link(link)
+        if not chat_id or not msg_id:
+            return {"ok": False, "msg": "Invalid link! Use https://t.me/c/..."}
         global current_task
         current_task = asyncio.create_task(run_single_download(chat_id, msg_id))
+        return {"ok": True, "msg": "Phone download started!"}
 
-    if loop:
-        loop.call_soon_threadsafe(_start)
-    return json.dumps({"ok": True, "msg": "Single download started!"})
+    try:
+        return json.dumps(run_coro(_prep(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_single_to_group(link):
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Another task is running!"})
+    if not db.get("dest_chat"):
+        return json.dumps({"ok": False, "msg": "Pehle Target Group select karein!"})
+
+    async def _prep():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!"}
+        chat_id, _, msg_id = await parse_msg_link(link)
+        if not chat_id or not msg_id:
+            return {"ok": False, "msg": "Invalid link! Use https://t.me/c/..."}
+        global current_task
+        current_task = asyncio.create_task(run_single_to_group(chat_id, msg_id))
+        return {"ok": True, "msg": f"Uploading single video -> {db['dest_chat']['title']}!"}
+
+    try:
+        return json.dumps(run_coro(_prep(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
 
 
 def ui_scan_clone(mode, link):
     match = LINK_PATTERN.search(link or "")
     if not match:
-        return json.dumps({"ok": False, "msg": "Invalid link!"})
+        return json.dumps({"ok": False, "msg": "Invalid link! Use https://t.me/c/..."})
     src_id = int(f"-100{match.group(1)}")
     topic_id = int(match.group(2)) if match.group(2) else None
     if mode == "only_topic" and not topic_id:
@@ -833,7 +1283,11 @@ def ui_scan_clone(mode, link):
             elif m.text:
                 t += 1; tot += 1
         pending_preview = {"source_id": src_id, "orig_title": title, "mode": mode, "topic_id": topic_id, "total": tot}
-        return {"ok": True, "msg": f"Title: {title}\nTotal: {tot} (Videos: {v}, Files: {d}, Photos: {p}, Text: {t})"}
+        dest_info = db["dest_chat"]["title"] if db.get("dest_chat") else "Auto-Create New Backup"
+        return {
+            "ok": True,
+            "msg": f"Source: {title}\nTarget: {dest_info}\nTotal: {tot} (Videos: {v}, Files: {d}, Photos: {p}, Text: {t})"
+        }
 
     try:
         return json.dumps(run_coro(_scan(), 90))
@@ -854,21 +1308,48 @@ def ui_confirm_clone():
         pv = pending_preview
         pending_preview = None
         mode = pv["mode"]
-        if mode == "all_topics":
-            new_title = f"{pv['orig_title']} (Backup Topics)"
-            dest_id, tmap = await create_forum_and_topics(pv["source_id"], new_title, pv["orig_title"])
+        dest_cfg = db.get("dest_chat")
+
+        use_bot = False
+        dest_topic = None
+        dest_is_forum = False
+
+        if dest_cfg:
+            dest_id = dest_cfg["id"]
+            new_title = dest_cfg["title"]
+            dest_topic = dest_cfg.get("topic_id")
+            dest_is_forum = bool(dest_cfg.get("is_forum", False))
+            if mode == "all_topics" and dest_is_forum:
+                tmap = await sync_topics_to_forum(pv["source_id"], dest_id)
+            else:
+                tmap = {}
+            if db.get("bot_token"):
+                ok, bmsg = await ensure_bot_admin_in_chat(dest_id)
+                use_bot = ok
+                if not ok:
+                    add_log(f"⚠️ {bmsg} (Using direct upload)")
         else:
-            suf = f"Topic {pv['topic_id']} (Backup)" if mode == "only_topic" else "(Backup)"
-            new_title = f"{pv['orig_title']} {suf}"
-            cr = await user_client(CreateChannelRequest(title=new_title, about="Auto Backup", megagroup=False))
-            dest_id = int(f"-100{cr.chats[0].id}")
-            tmap = {}
+            if mode == "all_topics":
+                new_title = f"{pv['orig_title']} (Backup Topics)"
+                dest_id, tmap = await create_forum_and_topics(pv["source_id"], new_title, pv["orig_title"])
+                dest_is_forum = True
+            else:
+                suf = f"Topic {pv['topic_id']} (Backup)" if mode == "only_topic" else "(Backup)"
+                new_title = f"{pv['orig_title']} {suf}"
+                cr = await user_client(CreateChannelRequest(title=new_title, about="Auto Backup", megagroup=False))
+                dest_id = int(f"-100{cr.chats[0].id}")
+                tmap = {}
+            if db.get("bot_token"):
+                use_bot = await try_promote_bot_in_new_chat(dest_id)
 
         db["clone_job"] = {
             "active": True,
             "source_id": pv["source_id"],
             "dest_id": dest_id,
             "dest_title": new_title,
+            "dest_topic_id": dest_topic,
+            "dest_is_forum": dest_is_forum,
+            "use_bot": use_bot,
             "mode": mode,
             "topic_id": pv["topic_id"],
             "topic_map": tmap,
@@ -878,7 +1359,7 @@ def ui_confirm_clone():
         }
         save_db()
         current_task = asyncio.create_task(run_clone_task())
-        return {"ok": True, "msg": "Clone Started!"}
+        return {"ok": True, "msg": f"Clone Started -> {new_title}!"}
 
     try:
         return json.dumps(run_coro(_start_clone(), 60))
@@ -904,21 +1385,46 @@ def ui_add_monitor(mode, link):
             return {"ok": False, "msg": "Telegram disconnected!"}
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Live")
-        if mode == "all_topics":
-            new_title = f"{title} (Live Topics)"
-            dest_id, tmap = await create_forum_and_topics(src_id, new_title, title)
+        dest_cfg = db.get("dest_chat")
+
+        use_bot = False
+        dest_topic = None
+        dest_is_forum = False
+
+        if dest_cfg:
+            dest_id = dest_cfg["id"]
+            new_title = dest_cfg["title"]
+            dest_topic = dest_cfg.get("topic_id")
+            dest_is_forum = bool(dest_cfg.get("is_forum", False))
+            if mode == "all_topics" and dest_is_forum:
+                tmap = await sync_topics_to_forum(src_id, dest_id)
+            else:
+                tmap = {}
+            if db.get("bot_token"):
+                ok, _ = await ensure_bot_admin_in_chat(dest_id)
+                use_bot = ok
         else:
-            suf = f"Topic {topic_id} (Live)" if mode == "only_topic" else "(Live)"
-            new_title = f"{title} {suf}"
-            cr = await user_client(CreateChannelRequest(title=new_title, about="24/7 Live Backup", megagroup=False))
-            dest_id = int(f"-100{cr.chats[0].id}")
-            tmap = {}
+            if mode == "all_topics":
+                new_title = f"{title} (Live Topics)"
+                dest_id, tmap = await create_forum_and_topics(src_id, new_title, title)
+                dest_is_forum = True
+            else:
+                suf = f"Topic {topic_id} (Live)" if mode == "only_topic" else "(Live)"
+                new_title = f"{title} {suf}"
+                cr = await user_client(CreateChannelRequest(title=new_title, about="24/7 Live Backup", megagroup=False))
+                dest_id = int(f"-100{cr.chats[0].id}")
+                tmap = {}
+            if db.get("bot_token"):
+                use_bot = await try_promote_bot_in_new_chat(dest_id)
 
         db["monitors"][mkey] = {
             "source_id": src_id,
             "source_title": title,
             "dest_id": dest_id,
             "dest_title": new_title,
+            "dest_topic_id": dest_topic,
+            "dest_is_forum": dest_is_forum,
+            "use_bot": use_bot,
             "mode": mode,
             "topic_id": topic_id,
             "topic_map": tmap,
@@ -927,8 +1433,8 @@ def ui_add_monitor(mode, link):
             "last_msg_id": 0
         }
         save_db()
-        add_log(f"📡 Added 24/7 Monitor: {new_title}")
-        return {"ok": True, "msg": "24/7 Monitor Started!"}
+        add_log(f"📡 Added 24/7 Monitor -> {new_title}")
+        return {"ok": True, "msg": f"24/7 Monitor Started -> {new_title}!"}
 
     try:
         return json.dumps(run_coro(_add(), 60))
@@ -1010,10 +1516,22 @@ def ui_get_state():
             "status": st,
             "paused": bool(m.get("paused"))
         })
+    dest = db.get("dest_chat")
+    dest_label = "Auto-Create New Channel"
+    if dest:
+        badge = "🤖 Bot Admin OK" if dest.get("bot_admin") else "👤 Direct"
+        dest_label = f"{dest['title']} ({badge})"
+
+    bot_user = db.get("bot_username")
+    bot_label = f"🤖 Connected: @{bot_user}" if bot_user else "⚪ No Bot Token (Direct Mode)"
+
     return json.dumps({
         "licensed": is_licensed(),
         "logged_in": bool(db.get("session")),
         "status": status_line,
+        "bot_label": bot_label,
+        "dest_label": dest_label,
+        "safe_mode": is_safe_mode(),
         "has_clone": bool(db.get("clone_job")),
         "running": bool(current_task and not current_task.done()),
         "monitors": mons,
