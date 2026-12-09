@@ -811,6 +811,47 @@ class MainActivity : Activity() {
         // 2. LOGIN CARD
         loginCard = makeCard().apply { visibility = View.GONE }
         loginCard.addView(makeTitle("📱 Login Telegram Account"))
+
+        val hasBuiltInApi = BuildConfig.TG_API_ID.trim().let { it.isNotEmpty() && it != "0" } &&
+                            BuildConfig.TG_API_HASH.trim().isNotEmpty()
+
+        val apiBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (hasBuiltInApi) View.GONE else View.VISIBLE
+        }
+        val apiHelpText = TextView(this).apply {
+            text = if (hasBuiltInApi) {
+                "⚙️ Optional: Apna custom API ID / Hash use karne ke liye bharein:"
+            } else {
+                "⚠️ APK me API ID / Hash empty hai! my.telegram.org se lekar neeche dalein (1 baar save hoga):"
+            }
+            setTextColor(Color.parseColor("#FDE68A"))
+            textSize = 12f
+            setPadding(0, 4, 0, 6)
+        }
+        val apiIdInput = makeInput("Enter Telegram API ID (numbers, e.g. 24159876)").apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val apiHashInput = makeInput("Enter Telegram API Hash (32-char code)")
+        apiBox.addView(apiHelpText)
+        apiBox.addView(apiIdInput)
+        apiBox.addView(apiHashInput)
+
+        val toggleApiBtn = Button(this).apply {
+            text = if (hasBuiltInApi) "⚙️ Custom API ID / Hash (Optional)" else "🔑 API ID & Hash Required"
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 12f
+            background = cardBg("#0F172A")
+            setPadding(20, 12, 20, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 4, 0, 10) }
+            setOnClickListener {
+                apiBox.visibility = if (apiBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+
         val phoneInput = makeInput("+919876543210")
         val otpInput = makeInput("Enter OTP (e.g. 12345)").apply { visibility = View.GONE }
         val twoFaInput = makeInput("Enter 2FA Password", true).apply { visibility = View.GONE }
@@ -820,10 +861,16 @@ class MainActivity : Activity() {
 
         val sendOtpBtn = makeBtn("📩 Send OTP", "#2563EB") {
             toast("Sending OTP...")
+            val ph = phoneInput.text.toString()
+            val cid = apiIdInput.text.toString()
+            val chash = apiHashInput.text.toString()
             executor.execute {
-                val res = safeJson(pyCall("ui_send_code", phoneInput.text.toString()))
+                val res = safeJson(pyCall("ui_send_code", ph, cid, chash))
                 uiHandler.post {
                     toast(res.optString("msg", "Done"))
+                    if (res.optBoolean("need_api")) {
+                        apiBox.visibility = View.VISIBLE
+                    }
                     if (res.optBoolean("ok")) {
                         otpInput.visibility = View.VISIBLE
                         verifyOtpBtn.visibility = View.VISIBLE
@@ -857,6 +904,8 @@ class MainActivity : Activity() {
             }
         }.apply { visibility = View.GONE }
 
+        loginCard.addView(toggleApiBtn)
+        loginCard.addView(apiBox)
         loginCard.addView(phoneInput)
         loginCard.addView(sendOtpBtn)
         loginCard.addView(otpInput)
