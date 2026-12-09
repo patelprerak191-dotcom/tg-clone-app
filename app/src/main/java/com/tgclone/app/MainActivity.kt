@@ -33,6 +33,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -85,15 +87,64 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashRecorder()
         super.onCreate(savedInstanceState)
-        ensureEngineInitialized()
-        requestRequiredPermissions()
-        start24x7Service()
-        buildUi()
-        uiHandler.post(pollRunnable)
 
-        uiHandler.postDelayed({ checkForAppUpdate(manual = false) }, 3000)
+        // Build UI immediately so main thread never blocks/ANRs
+        buildUi()
+        showPreviousCrashIfAny()
+
+        // Initialize Python engine in background thread
+        executor.execute {
+            ensureEngineInitialized()
+        }
+
+        // Start 24/7 foreground service & request permissions safely after UI renders
+        uiHandler.postDelayed({
+            start24x7Service()
+            requestRequiredPermissions()
+        }, 1200)
+
+        uiHandler.post(pollRunnable)
+        uiHandler.postDelayed({ checkForAppUpdate(manual = false) }, 3500)
         handleUpdateIntent(intent)
+    }
+
+    private fun installCrashRecorder() {
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val crashFile = File(filesDir, "last_crash.txt")
+                crashFile.writeText(sw.toString().take(3500))
+            } catch (_: Throwable) {
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun showPreviousCrashIfAny() {
+        try {
+            val crashFile = File(filesDir, "last_crash.txt")
+            if (crashFile.exists()) {
+                val trace = crashFile.readText()
+                crashFile.delete()
+                if (trace.isNotBlank()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("⚠️ Previous Crash Log")
+                        .setMessage(trace.take(1500))
+                        .setPositiveButton("Copy Error") { _, _ ->
+                            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cb.setPrimaryClip(ClipData.newPlainText("CrashLog", trace))
+                            toast("Crash log copied!")
+                        }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -124,9 +175,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Generates a persistent hardware-bound Device ID that survives app uninstall/reinstall.
-     */
     private fun getPersistentDeviceId(): String {
         try {
             val widevineUuid = UUID(-1301668207276963122L, -6645017420763422227L)
@@ -143,7 +191,7 @@ class MainActivity : Activity() {
                 val hex = md.digest(wvId).joinToString("") { "%02x".format(it) }
                 return "DEV-" + hex.substring(0, 20).uppercase()
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
 
         val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
@@ -161,7 +209,7 @@ class MainActivity : Activity() {
     private fun ensureEngineInitialized() {
         try {
             if (!Python.isStarted()) {
-                Python.start(AndroidPlatform(this))
+                Python.start(AndroidPlatform(applicationContext))
             }
             val dbPath = File(filesDir, "bot_db.json").absolutePath
             val tempDir = File(cacheDir, "temp").absolutePath
@@ -183,7 +231,10 @@ class MainActivity : Activity() {
                 tempDir,
                 pubDir
             )
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            uiHandler.post {
+                statusBanner.text = "⚠️ Engine Init Error: ${t.message}"
+            }
         }
     }
 
@@ -195,42 +246,39 @@ class MainActivity : Activity() {
             } else {
                 startService(svc)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
     private fun requestRequiredPermissions() {
-        val perms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        try {
+            val perms = mutableListOf<String>()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
             }
-        } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
-            if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            if (perms.isNotEmpty()) {
+                requestPermissions(perms.toTypedArray(), 101)
             }
-        }
-        if (perms.isNotEmpty()) {
-            requestPermissions(perms.toTypedArray(), 101)
-        }
 
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:$packageName")
                 }
                 startActivity(intent)
-            } catch (_: Exception) {
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            try {
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                     data = Uri.parse("package:$packageName")
                 }
                 startActivity(intent)
-            } catch (_: Exception) {
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -327,7 +375,7 @@ class MainActivity : Activity() {
                 .build()
 
             nm.notify(UPDATE_NOTIF_ID, notif)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -640,7 +688,6 @@ class MainActivity : Activity() {
         headerRow.addView(checkUpdBtn)
         root.addView(headerRow)
 
-        // LICENSE STATUS CHIP
         licenseBanner = TextView(this).apply {
             text = "🔒 Checking Device License..."
             setTextColor(Color.parseColor("#A7F3D0"))
@@ -657,7 +704,6 @@ class MainActivity : Activity() {
         }
         root.addView(licenseBanner)
 
-        // IN-APP UPDATE BANNER
         updateBannerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#065F46")
@@ -700,7 +746,7 @@ class MainActivity : Activity() {
         }
         root.addView(statusBanner)
 
-        // 1. ACTIVATION CARD (1-Device Locked Token + Request from Admin)
+        // 1. ACTIVATION CARD
         activationCard = makeCard()
         activationCard.addView(makeTitle("🔒 Activate Device Token"))
 
@@ -1250,7 +1296,7 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1261,7 +1307,7 @@ class MainActivity : Activity() {
             val mod = Python.getInstance().getModule("engine")
             val res = mod.callAttr(func, *args)
             res?.toString() ?: """{"ok":true,"msg":"Done"}"""
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             val clean = (e.message ?: "Error").replace("\"", "'").replace("\n", " ")
             """{"ok":false,"msg":"$clean"}"""
         }
