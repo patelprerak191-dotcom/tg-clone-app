@@ -1237,18 +1237,25 @@ async def connect_saved_session():
         add_log(f"❌ Connect error: {e}")
 
 
-def init_engine(api_id_str, api_hash, admin_secret, sb_url, sb_key, dev_id, dev_name, db_path, temp_dir, download_dir):
+def init_engine(*args):
     global API_ID, API_HASH, ADMIN_SECRET, SUPABASE_URL, SUPABASE_KEY, DEVICE_ID, DEVICE_NAME
     global DB_PATH, TEMP_DIR, DOWNLOAD_DIR, loop, pause_event, monitor_queue, monitor_lock
     if loop is not None:
         return
-    API_ID = int(api_id_str or 0)
-    API_HASH = api_hash or ""
-    ADMIN_SECRET = admin_secret or "admin1234"
-    SUPABASE_URL = (sb_url or "").strip()
-    SUPABASE_KEY = (sb_key or "").strip()
-    DEVICE_ID = (dev_id or "").strip()
-    DEVICE_NAME = (dev_name or "Android").strip()
+    if len(args) >= 10:
+        api_id_str, api_hash, admin_secret, sb_url, sb_key, dev_id, dev_name, db_path, temp_dir, download_dir = args[:10]
+    elif len(args) == 6:
+        api_id_str, api_hash, admin_secret, db_path, temp_dir, download_dir = args
+        sb_url, sb_key, dev_id, dev_name = "", "", "", "Android"
+    else:
+        raise ValueError(f"Invalid init_engine args count: {len(args)}")
+    API_ID = int(str(api_id_str or "0").strip() or 0)
+    API_HASH = str(api_hash or "").strip()
+    ADMIN_SECRET = str(admin_secret or "admin1234").strip()
+    SUPABASE_URL = str(sb_url or "").strip()
+    SUPABASE_KEY = str(sb_key or "").strip()
+    DEVICE_ID = str(dev_id or "").strip()
+    DEVICE_NAME = str(dev_name or "Android").strip()
     DB_PATH = db_path
     TEMP_DIR = temp_dir
     DOWNLOAD_DIR = download_dir
