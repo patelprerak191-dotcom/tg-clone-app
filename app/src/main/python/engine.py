@@ -8,6 +8,12 @@ import hashlib
 import secrets
 import asyncio
 import threading
+import urllib.request
+import urllib.parse
+import urllib.error
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
+
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import (
@@ -38,6 +44,10 @@ PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(?:(\d+)/)?(\d
 API_ID = 0
 API_HASH = ""
 ADMIN_SECRET = "admin1234"
+SUPABASE_URL = ""
+SUPABASE_KEY = ""
+DEVICE_ID = ""
+DEVICE_NAME = "Android Device"
 DB_PATH = ""
 TEMP_DIR = ""
 DOWNLOAD_DIR = ""
@@ -56,6 +66,7 @@ monitor_lock = None
 monitor_busy = False
 last_finish_time = 0
 pending_preview = None
+server_time_offset = 0.0  # server_ts - local_ts
 
 status_line = "Initializing..."
 logs = []
@@ -110,6 +121,10 @@ def is_safe_mode():
     return bool(db.get("safe_mode", True))
 
 
+def now_server_ts():
+    return time.time() + server_time_offset
+
+
 # ---------------- HARDWARE AES ACCELERATOR ----------------
 def patch_fast_aes():
     try:
@@ -140,57 +155,246 @@ def patch_fast_aes():
     return False
 
 
-# ---------------- OFFLINE SIGNED KEY SYSTEM ----------------
-def generate_access_key(days_int):
-    days = int(days_int)
-    expiry = 0 if days <= 0 else int(time.time() + days * 86400)
-    nonce = secrets.token_hex(2).upper()
-    raw = f"{days}:{expiry}:{nonce}".encode("utf-8")
-    sig = hmac.new(ADMIN_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:8].upper()
-    return f"TG24-{days}-{expiry}-{nonce}-{sig}"
+# ---------------- SUPABASE DEVICE-LOCKED LICENSE SYSTEM ----------------
+def _sb_request(method, path, payload=None):
+    global server_time_offset
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Supabase config missing in APK!")
+
+    url = SUPABASE_URL.rstrip("/") + "/rest/v1/" + path.lstrip("/")
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation"
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            date_hdr = resp.headers.get("Date")
+            if date_hdr:
+                try:
+                    srv_dt = parsedate_to_datetime(date_hdr)
+                    server_time_offset = srv_dt.timestamp() - time.time()
+                except Exception:
+                    pass
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else []
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Server Error ({e.code}): {err_body[:120]}")
+
+
+def _parse_iso_ts(iso_str):
+    if not iso_str:
+        return 0
+    try:
+        s = iso_str.replace("Z", "+00:00")
+        return int(datetime.fromisoformat(s).timestamp())
+    except Exception:
+        return 0
+
+
+def format_remaining_time(expiry_ts):
+    if not expiry_ts or expiry_ts <= 0:
+        return "♾️ Lifetime Active"
+    rem = int(expiry_ts - now_server_ts())
+    if rem <= 0:
+        return "⏰ Expired"
+    days = rem // 86400
+    hours = (rem % 86400) // 3600
+    mins = (rem % 3600) // 60
+    if days > 0:
+        return f"⏳ {days}d {hours}h remaining"
+    elif hours > 0:
+        return f"⏳ {hours}h {mins}m remaining"
+    return f"⏳ {mins}m remaining"
+
+
+async def force_expire_logout(reason):
+    global current_task, user_client
+    had_license = bool(db.get("license"))
+    had_session = bool(db.get("session"))
+    db["license"] = None
+    db["session"] = None
+    db["clone_job"] = None
+    for m in db.get("monitors", {}).values():
+        m["paused"] = True
+    save_db()
+
+    if current_task and not current_task.done():
+        current_task.cancel()
+        current_task = None
+
+    if user_client:
+        try:
+            await user_client.disconnect()
+        except Exception:
+            pass
+        user_client = None
+
+    if had_license or had_session:
+        add_log(reason)
+
+
+def sync_device_license_blocking():
+    """
+    Checks Supabase for this DEVICE_ID.
+    1. If this device already has an active token in cloud -> auto-activates (even after reinstall!).
+    2. If token expired or revoked -> returns ('expired', reason) so watchdog logs user out.
+    """
+    if not SUPABASE_URL or not SUPABASE_KEY or not DEVICE_ID:
+        return "offline", ""
+
+    q_dev = urllib.parse.quote(DEVICE_ID, safe="")
+    rows = _sb_request("GET", f"app_licenses?device_id=eq.{q_dev}&select=*")
+    if not rows:
+        if db.get("license"):
+            return "expired", "🚫 Token removed or unlocked by Admin. Auto-logged out!"
+        return "none", ""
+
+    # Pick the latest non-revoked valid row if multiple exist
+    now_ts = now_server_ts()
+    valid_row = None
+    last_reason = ""
+    for row in rows:
+        if row.get("is_revoked"):
+            last_reason = "🚫 Admin ne aapka access revoke kar diya hai!"
+            continue
+        exp_ts = _parse_iso_ts(row.get("expires_at"))
+        if exp_ts > 0 and now_ts >= exp_ts:
+            last_reason = "⏰ Aapke Token ki time limit khatam ho gayi hai! Auto-logged out."
+            continue
+        valid_row = row
+        break
+
+    if not valid_row:
+        return "expired", last_reason or "⏰ Token expired!"
+
+    exp_ts = _parse_iso_ts(valid_row.get("expires_at"))
+    db["license"] = {
+        "token": valid_row.get("token"),
+        "device_id": DEVICE_ID,
+        "expiry": exp_ts,
+        "label": valid_row.get("label", "")
+    }
+    save_db()
+    return "active", format_remaining_time(exp_ts)
 
 
 def verify_and_activate_key(key_str):
-    key = (key_str or "").strip().upper()
-    parts = key.split("-")
-    if len(parts) != 5 or parts[0] != "TG24":
-        return json.dumps({"ok": False, "msg": "Invalid Key Format!"})
+    token = (key_str or "").strip().upper()
+    if not token:
+        return json.dumps({"ok": False, "msg": "Token paste karein!"})
+
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return json.dumps({"ok": False, "msg": "Server config missing!"})
+
     try:
-        days = int(parts[1])
-        expiry = int(parts[2])
-        nonce = parts[3]
-        sig = parts[4]
-    except ValueError:
-        return json.dumps({"ok": False, "msg": "Corrupted Key!"})
+        q_tok = urllib.parse.quote(token, safe="")
+        rows = _sb_request("GET", f"app_licenses?token=eq.{q_tok}&select=*")
+        if not rows:
+            return json.dumps({"ok": False, "msg": "❌ Invalid Token! Admin se sahi token lein."})
 
-    raw = f"{days}:{expiry}:{nonce}".encode("utf-8")
-    expected = hmac.new(ADMIN_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:8].upper()
-    if not hmac.compare_digest(sig, expected):
-        return json.dumps({"ok": False, "msg": "Invalid Key Signature!"})
+        row = rows[0]
+        if row.get("is_revoked"):
+            return json.dumps({"ok": False, "msg": "🚫 Ye Token block/revoke ho chuka hai!"})
 
-    if expiry > 0 and time.time() > expiry:
-        return json.dumps({"ok": False, "msg": "Ye Key Expire ho chuki hai!"})
+        locked_dev = (row.get("device_id") or "").strip()
+        if locked_dev and locked_dev != DEVICE_ID:
+            dev_label = row.get("device_name") or "another phone"
+            return json.dumps({
+                "ok": False,
+                "msg": f"🔒 Ye Token pehle se kisi aur device ({dev_label}) par lock hai!"
+            })
 
-    db["license"] = {"key": key, "days": days, "expiry": expiry}
-    save_db()
-    add_log("✅ App Activated!")
-    return json.dumps({"ok": True, "msg": "App Activated Successfully!"})
+        now_ts = now_server_ts()
+        exp_ts = _parse_iso_ts(row.get("expires_at"))
+
+        if locked_dev == DEVICE_ID:
+            if exp_ts > 0 and now_ts >= exp_ts:
+                return json.dumps({"ok": False, "msg": "⏰ Ye Token expire ho chuka hai! Naya token lein."})
+        else:
+            # First time activation: lock strictly to this device & start timer
+            dur_hours = int(row.get("duration_hours") or 0)
+            now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+            if dur_hours > 0:
+                exp_dt = now_dt + timedelta(hours=dur_hours)
+                exp_iso = exp_dt.isoformat()
+                exp_ts = int(exp_dt.timestamp())
+            else:
+                exp_iso = None
+                exp_ts = 0
+
+            updated = _sb_request(
+                "PATCH",
+                f"app_licenses?token=eq.{q_tok}&device_id=is.null",
+                {
+                    "device_id": DEVICE_ID,
+                    "device_name": DEVICE_NAME,
+                    "activated_at": now_dt.isoformat(),
+                    "expires_at": exp_iso
+                }
+            )
+            if not updated:
+                return json.dumps({"ok": False, "msg": "🔒 Token abhi kisi aur device ne lock kar liya!"})
+
+        db["license"] = {
+            "token": token,
+            "device_id": DEVICE_ID,
+            "expiry": exp_ts,
+            "label": row.get("label", "")
+        }
+        save_db()
+        rem_txt = format_remaining_time(exp_ts)
+        add_log(f"✅ Device Locked & Activated ({rem_txt})")
+        return json.dumps({"ok": True, "msg": f"✅ Activated! ({rem_txt})"})
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
 
 
 def is_licensed():
     lic = db.get("license")
     if not lic:
         return False
+    if lic.get("device_id") and DEVICE_ID and lic.get("device_id") != DEVICE_ID:
+        return False
     expiry = lic.get("expiry", 0)
-    if expiry > 0 and time.time() > expiry:
-        db["license"] = None
-        save_db()
+    if expiry > 0 and now_server_ts() >= expiry:
         return False
     return True
 
 
-def verify_admin_secret(secret_input):
-    return hmac.compare_digest((secret_input or "").strip(), ADMIN_SECRET)
+async def license_watchdog_worker():
+    """
+    1. On startup: checks if this device already has a valid token in Supabase (auto-login after reinstall).
+    2. Every 60s: checks expiry & remote revocation; auto-logs out immediately when expired/revoked.
+    """
+    await asyncio.sleep(1.0)
+    while True:
+        try:
+            # Fast local expiry check first
+            lic = db.get("license")
+            if lic:
+                exp = lic.get("expiry", 0)
+                if exp > 0 and now_server_ts() >= exp:
+                    await force_expire_logout("⏰ Token time limit khatam! Auto-logged out.")
+                    await asyncio.sleep(30)
+                    continue
+
+            # Online sync with Supabase
+            status, info = await asyncio.to_thread(sync_device_license_blocking)
+            if status == "expired":
+                await force_expire_logout(info)
+            elif status == "active" and not lic:
+                add_log(f"🔓 Auto-Verified Device ({info})")
+                if db.get("session") and (not user_client or not user_client.is_connected()):
+                    await connect_saved_session()
+        except Exception:
+            pass
+
+        await asyncio.sleep(60)
 
 
 # ---------------- LINK PARSER ----------------
@@ -418,6 +622,8 @@ def make_progress_cb(prefix, group_updater=None):
     start_t = [time.time()]
 
     async def cb(curr, tot):
+        if not is_licensed():
+            raise asyncio.CancelledError("License expired")
         if pause_event and not pause_event.is_set():
             add_log(f"⏸️ PAUSED ({prefix})")
             if group_updater:
@@ -454,6 +660,8 @@ def make_wait_cb():
 
 async def ensure_user_connected():
     global user_client
+    if not is_licensed():
+        return False
     if not user_client:
         if db.get("session"):
             await connect_saved_session()
@@ -626,6 +834,8 @@ async def copy_monitor_msg(mon, msg_id):
     retries = 0
 
     while retries < 3:
+        if not is_licensed():
+            return False
         try:
             if not await ensure_user_connected():
                 return False
@@ -690,7 +900,7 @@ async def monitor_backfill_worker():
             try:
                 async for msg in user_client.iter_messages(src_id, **kwargs):
                     cur = db.get("monitors", {}).get(mkey)
-                    if not cur or cur.get("paused"):
+                    if not cur or cur.get("paused") or not is_licensed():
                         interrupted = True
                         break
                     while current_task and not current_task.done():
@@ -731,7 +941,7 @@ async def monitor_live_worker():
         while current_task and not current_task.done():
             await asyncio.sleep(3)
         mon = db.get("monitors", {}).get(mkey)
-        if not mon or mon.get("paused") or msg_id <= mon.get("last_msg_id", 0):
+        if not mon or mon.get("paused") or not is_licensed() or msg_id <= mon.get("last_msg_id", 0):
             monitor_queue.task_done()
             continue
 
@@ -751,6 +961,8 @@ async def monitor_live_worker():
 # ---------------- CLONER & SINGLE DOWNLOADS ----------------
 async def safe_rest(seconds):
     for rem in range(seconds, 0, -1):
+        if not is_licensed():
+            raise asyncio.CancelledError("Expired")
         if pause_event and not pause_event.is_set():
             add_log("⏸️ Paused during Safe Mode rest")
             await pause_event.wait()
@@ -767,7 +979,7 @@ async def run_clone_task():
         return
 
     if not await ensure_user_connected():
-        add_log("❌ Not logged in! Please login first.")
+        add_log("❌ Not logged in or Token expired!")
         current_task = None
         return
 
@@ -794,6 +1006,8 @@ async def run_clone_task():
 
     try:
         async for msg in user_client.iter_messages(src_id, **kwargs):
+            if not is_licensed():
+                break
             if max_msg_id and msg.id > max_msg_id:
                 break
 
@@ -869,11 +1083,12 @@ async def run_clone_task():
                 add_log(f"✅ Copied {copied}/{total} | Gap {gap}s...")
                 await asyncio.sleep(gap)
 
-        db["clone_job"] = None
-        save_db()
-        add_log(f"🎉 Clone Complete! Total {copied}/{total} -> {dest_title}")
+        if is_licensed():
+            db["clone_job"] = None
+            save_db()
+            add_log(f"🎉 Clone Complete! Total {copied}/{total} -> {dest_title}")
     except asyncio.CancelledError:
-        add_log(f"🛑 Clone Stopped at {copied}/{total} (Progress Saved! Tap Resume anytime)")
+        add_log(f"🛑 Clone Stopped at {copied}/{total}")
     except Exception as e:
         add_log(f"❌ Clone Error: {e}")
     finally:
@@ -885,7 +1100,7 @@ async def run_single_download(chat_id, msg_id):
     pause_event.set()
     try:
         if not await ensure_user_connected():
-            add_log("❌ Not logged in! Please login first.")
+            add_log("❌ Not logged in or Token expired!")
             return
 
         elapsed = time.time() - last_finish_time
@@ -934,7 +1149,7 @@ async def run_single_to_group(src_id, msg_id):
     pause_event.set()
     try:
         if not await ensure_user_connected():
-            add_log("❌ Not logged in! Please login first.")
+            add_log("❌ Not logged in or Token expired!")
             return
 
         dest = db.get("dest_chat")
@@ -977,6 +1192,10 @@ async def run_single_to_group(src_id, msg_id):
 # ---------------- TELEGRAM CLIENT INIT & AUTH ----------------
 async def connect_saved_session():
     global user_client
+    if not is_licensed():
+        add_log("🔒 Please Activate Device Token.")
+        return
+
     sess = db.get("session")
     if not sess:
         add_log("⚪ Ready. Please Login Telegram.")
@@ -1018,13 +1237,18 @@ async def connect_saved_session():
         add_log(f"❌ Connect error: {e}")
 
 
-def init_engine(api_id_str, api_hash, admin_secret, db_path, temp_dir, download_dir):
-    global API_ID, API_HASH, ADMIN_SECRET, DB_PATH, TEMP_DIR, DOWNLOAD_DIR, loop, pause_event, monitor_queue, monitor_lock
+def init_engine(api_id_str, api_hash, admin_secret, sb_url, sb_key, dev_id, dev_name, db_path, temp_dir, download_dir):
+    global API_ID, API_HASH, ADMIN_SECRET, SUPABASE_URL, SUPABASE_KEY, DEVICE_ID, DEVICE_NAME
+    global DB_PATH, TEMP_DIR, DOWNLOAD_DIR, loop, pause_event, monitor_queue, monitor_lock
     if loop is not None:
         return
     API_ID = int(api_id_str or 0)
     API_HASH = api_hash or ""
     ADMIN_SECRET = admin_secret or "admin1234"
+    SUPABASE_URL = (sb_url or "").strip()
+    SUPABASE_KEY = (sb_key or "").strip()
+    DEVICE_ID = (dev_id or "").strip()
+    DEVICE_NAME = (dev_name or "Android").strip()
     DB_PATH = db_path
     TEMP_DIR = temp_dir
     DOWNLOAD_DIR = download_dir
@@ -1040,6 +1264,7 @@ def init_engine(api_id_str, api_hash, admin_secret, db_path, temp_dir, download_
         pause_event.set()
         monitor_queue = asyncio.Queue()
         monitor_lock = asyncio.Lock()
+        loop.create_task(license_watchdog_worker())
         loop.create_task(connect_saved_session())
         loop.create_task(monitor_backfill_worker())
         loop.create_task(monitor_live_worker())
@@ -1063,6 +1288,8 @@ def run_coro(coro, timeout=30):
 
 # ---------------- UI BRIDGE FUNCTIONS ----------------
 def ui_send_code(phone):
+    if not is_licensed():
+        return json.dumps({"ok": False, "msg": "Pehle Token activate karein!"})
     p = (phone or "").replace(" ", "").strip()
     if not p.startswith("+") or len(p) < 10:
         return json.dumps({"ok": False, "msg": "Country code ke sath number dalein (e.g. +919876543210)"})
@@ -1316,7 +1543,7 @@ def ui_scan_clone(mode, range_mode, link):
     async def _scan():
         global pending_preview
         if not await ensure_user_connected():
-            return {"ok": False, "msg": "Telegram disconnected! Check internet."}
+            return {"ok": False, "msg": "Telegram disconnected or Token expired!"}
 
         src_id, topic_id, anchor_id = await parse_msg_link(link)
         if not src_id or not anchor_id:
@@ -1399,7 +1626,7 @@ def ui_confirm_clone():
     async def _start_clone():
         global pending_preview, current_task
         if not await ensure_user_connected():
-            return {"ok": False, "msg": "Telegram disconnected!"}
+            return {"ok": False, "msg": "Telegram disconnected or Token expired!"}
         pv = pending_preview
         pending_preview = None
         mode = pv["mode"]
@@ -1467,7 +1694,7 @@ def ui_confirm_clone():
 def ui_add_monitor(mode, range_mode, link):
     async def _add():
         if not await ensure_user_connected():
-            return {"ok": False, "msg": "Telegram disconnected!"}
+            return {"ok": False, "msg": "Telegram disconnected or Token expired!"}
 
         src_id, topic_id, anchor_id = await parse_msg_link(link)
         if not src_id or not anchor_id:
@@ -1551,6 +1778,9 @@ def ui_task_control(action):
                 pause_event.clear()
             add_log("⏸️ Pausing task...")
         elif action == "resume":
+            if not is_licensed():
+                add_log("🔒 Token expired! Cannot resume.")
+                return
             if pause_event:
                 pause_event.set()
             if (not current_task or current_task.done()) and db.get("clone_job"):
@@ -1590,6 +1820,9 @@ def ui_monitor_control(mkey, action):
             db["monitors"][mkey]["paused"] = True
             add_log(f"⏸️ Monitor paused: {db['monitors'][mkey]['source_title']}")
         elif action == "resume":
+            if not is_licensed():
+                add_log("🔒 Token expired!")
+                return
             db["monitors"][mkey]["paused"] = False
             add_log(f"▶️ Monitor resumed: {db['monitors'][mkey]['source_title']}")
         elif action == "stop":
@@ -1624,8 +1857,12 @@ def ui_get_state():
     bot_user = db.get("bot_username")
     bot_label = f"🤖 Connected: @{bot_user}" if bot_user else "⚪ No Bot Token (Direct Mode)"
 
+    lic = db.get("license") or {}
+    lic_status = format_remaining_time(lic.get("expiry", 0)) if is_licensed() else "🔒 Locked"
+
     return json.dumps({
         "licensed": is_licensed(),
+        "license_info": lic_status,
         "logged_in": bool(db.get("session")),
         "status": status_line,
         "bot_label": bot_label,
