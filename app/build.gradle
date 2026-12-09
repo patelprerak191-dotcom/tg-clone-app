@@ -4,6 +4,15 @@ plugins {
     id 'com.chaquo.python'
 }
 
+def apiId = System.getenv("TG_API_ID") ?: "0"
+def apiHash = System.getenv("TG_API_HASH") ?: ""
+def adminSecret = System.getenv("ADMIN_SECRET") ?: "admin1234"
+def sbUrl = System.getenv("SUPABASE_URL") ?: ""
+def sbKey = System.getenv("SUPABASE_KEY") ?: ""
+def adminContact = System.getenv("ADMIN_CONTACT") ?: ""
+def buildNum = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
+def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191-dotcom/tg-clone-app/releases/download/latest/version.json"
+
 android {
     namespace 'com.tgclone.app'
     compileSdk 34
@@ -12,24 +21,30 @@ android {
         applicationId "com.tgclone.app"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode buildNum
+        versionName "1.${buildNum}"
 
         ndk {
             abiFilters "arm64-v8a", "armeabi-v7a"
         }
 
-        def apiIdVal = (System.getenv("API_ID") ?: "0").replace('"', '\\"')
-        def apiHashVal = (System.getenv("API_HASH") ?: "").replace('"', '\\"')
-        def adminSecVal = (System.getenv("ADMIN_SECRET") ?: "admin1234").replace('"', '\\"')
-
-        buildConfigField "String", "TG_API_ID", "\"${apiIdVal}\""
-        buildConfigField "String", "TG_API_HASH", "\"${apiHashVal}\""
-        buildConfigField "String", "ADMIN_SECRET", "\"${adminSecVal}\""
+        buildConfigField "String", "TG_API_ID", "\"${apiId}\""
+        buildConfigField "String", "TG_API_HASH", "\"${apiHash}\""
+        buildConfigField "String", "ADMIN_SECRET", "\"${adminSecret}\""
+        buildConfigField "String", "SUPABASE_URL", "\"${sbUrl}\""
+        buildConfigField "String", "SUPABASE_KEY", "\"${sbKey}\""
+        buildConfigField "String", "ADMIN_CONTACT", "\"${adminContact}\""
+        buildConfigField "String", "UPDATE_JSON_URL", "\"${updateUrl}\""
     }
 
     buildFeatures {
         buildConfig true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
     }
 
     compileOptions {
@@ -52,5 +67,5 @@ chaquopy {
 }
 
 dependencies {
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
 }
