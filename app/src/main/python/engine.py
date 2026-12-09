@@ -74,6 +74,8 @@ logs = []
 db = {
     "license": None,
     "session": None,
+    "custom_api_id": 0,
+    "custom_api_hash": "",
     "bot_token": None,
     "bot_session": None,
     "bot_username": None,
@@ -82,6 +84,12 @@ db = {
     "clone_job": None,
     "monitors": {}
 }
+
+
+def get_effective_api():
+    aid = int(db.get("custom_api_id") or 0) or int(API_ID or 0)
+    ahash = (db.get("custom_api_hash") or "").strip() or (API_HASH or "").strip()
+    return aid, ahash
 
 
 def add_log(msg):
@@ -431,7 +439,8 @@ async def connect_saved_bot():
             bot_client = None
 
         sess_str = db.get("bot_session") or ""
-        bot_client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
+        aid, ahash = get_effective_api()
+        bot_client = TelegramClient(StringSession(sess_str), aid, ahash)
         await bot_client.start(bot_token=token)
         bme = await bot_client.get_me()
         db["bot_session"] = bot_client.session.save()
@@ -1202,7 +1211,8 @@ async def connect_saved_session():
         return
 
     try:
-        user_client = TelegramClient(StringSession(sess), API_ID, API_HASH)
+        aid, ahash = get_effective_api()
+        user_client = TelegramClient(StringSession(sess), aid, ahash)
         await user_client.connect()
         if not await user_client.is_user_authorized():
             db["session"] = None
@@ -1294,16 +1304,31 @@ def run_coro(coro, timeout=30):
 
 
 # ---------------- UI BRIDGE FUNCTIONS ----------------
-def ui_send_code(phone):
+def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
     if not is_licensed():
         return json.dumps({"ok": False, "msg": "Pehle Token activate karein!"})
     p = (phone or "").replace(" ", "").strip()
     if not p.startswith("+") or len(p) < 10:
         return json.dumps({"ok": False, "msg": "Country code ke sath number dalein (e.g. +919876543210)"})
 
+    cid_clean = re.sub(r"\D", "", str(custom_id_str or ""))
+    chash_clean = str(custom_hash_str or "").strip()
+    if cid_clean and chash_clean:
+        db["custom_api_id"] = int(cid_clean)
+        db["custom_api_hash"] = chash_clean
+        save_db()
+
+    aid, ahash = get_effective_api()
+    if not aid or not ahash:
+        return json.dumps({
+            "ok": False,
+            "need_api": True,
+            "msg": f"API ID ({aid}) ya API Hash (len={len(ahash)}) empty hai! Neeche my.telegram.org ka API ID aur Hash dalein."
+        })
+
     async def _task():
         global login_client, login_phone, login_hash
-        login_client = TelegramClient(StringSession(), API_ID, API_HASH)
+        login_client = TelegramClient(StringSession(), aid, ahash)
         await login_client.connect()
         sent = await login_client.send_code_request(p)
         login_phone = p
@@ -1867,8 +1892,11 @@ def ui_get_state():
     lic = db.get("license") or {}
     lic_status = format_remaining_time(lic.get("expiry", 0)) if is_licensed() else "🔒 Locked"
 
+    aid, ahash = get_effective_api()
     return json.dumps({
         "licensed": is_licensed(),
+        "has_api": bool(aid and ahash),
+        "api_id_preview": str(aid) if aid else "",
         "license_info": lic_status,
         "logged_in": bool(db.get("session")),
         "status": status_line,
