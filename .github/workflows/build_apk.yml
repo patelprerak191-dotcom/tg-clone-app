@@ -28,9 +28,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
+        with:
+          gradle-version: '8.7'
 
       - name: Build Debug APK
         env:
@@ -41,7 +40,17 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           ADMIN_CONTACT: ${{ secrets.ADMIN_CONTACT }}
           BUILD_NUMBER: ${{ github.run_number }}
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          PROJ_FILE=$(find . -maxdepth 3 -name "settings.gradle*" | head -n 1)
+          if [ -n "$PROJ_FILE" ]; then
+            cd "$(dirname "$PROJ_FILE")"
+          fi
+          if [ -f "./gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
 
       - name: Prepare Release APK & version.json
         env:
@@ -49,7 +58,12 @@ jobs:
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           REPO_NAME: ${{ github.repository }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk TGClone-latest.apk
+          APK_PATH=$(find . -path "*/app/build/outputs/apk/debug/app-debug.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "APK not found!"
+            exit 1
+          fi
+          cp "$APK_PATH" TGClone-latest.apk
           python3 - << 'EOF'
           import os, json
           run_num = int(os.environ.get("BUILD_NUMBER", "1"))
@@ -81,4 +95,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TGClone-24x7-App
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: TGClone-latest.apk
