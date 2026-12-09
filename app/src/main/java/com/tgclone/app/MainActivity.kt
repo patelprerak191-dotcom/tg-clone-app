@@ -3,6 +3,9 @@ package com.tgclone.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -11,6 +14,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaDrm
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,17 +32,26 @@ import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
     private lateinit var activationCard: LinearLayout
     private lateinit var loginCard: LinearLayout
     private lateinit var dashboardCard: LinearLayout
+    private lateinit var updateBannerCard: LinearLayout
+    private lateinit var updateBannerText: TextView
     private lateinit var statusBanner: TextView
+    private lateinit var licenseBanner: TextView
     private lateinit var botStatusView: TextView
     private lateinit var destStatusView: TextView
     private lateinit var safeModeCheck: CheckBox
@@ -50,6 +63,19 @@ class MainActivity : Activity() {
     private var selectedRange = "all"
     private var lastStateHash = ""
     private var updatingSafeCheck = false
+
+    private var latestRemoteCode = 0
+    private var latestRemoteName = ""
+    private var latestApkUrl = ""
+    private var latestNotes = ""
+    private var pendingInstallApk: File? = null
+    private var isDownloadingUpdate = false
+
+    companion object {
+        private const val UPDATE_CHANNEL_ID = "tgclone_updates"
+        private const val UPDATE_NOTIF_ID = 9001
+        private const val REQ_UNKNOWN_SOURCES = 202
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -65,6 +91,71 @@ class MainActivity : Activity() {
         start24x7Service()
         buildUi()
         uiHandler.post(pollRunnable)
+
+        uiHandler.postDelayed({ checkForAppUpdate(manual = false) }, 3000)
+        handleUpdateIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleUpdateIntent(intent)
+        }
+    }
+
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("open_update_dialog", false) == true && latestRemoteCode > BuildConfig.VERSION_CODE) {
+            showUpdatePopupDialog()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_UNKNOWN_SOURCES) {
+            val apk = pendingInstallApk
+            if (apk != null && apk.exists()) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                    launchApkInstaller(apk)
+                } else {
+                    toast("⚠️ Install permission allow karein tabhi update hoga!")
+                }
+            }
+        }
+    }
+
+    /**
+     * Generates a persistent hardware-bound Device ID that survives app uninstall/reinstall.
+     */
+    private fun getPersistentDeviceId(): String {
+        try {
+            val widevineUuid = UUID(-1301668207276963122L, -6645017420763422227L)
+            val wvDrm = MediaDrm(widevineUuid)
+            val wvId = wvDrm.getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                wvDrm.close()
+            } else {
+                @Suppress("DEPRECATION")
+                wvDrm.release()
+            }
+            if (wvId != null && wvId.isNotEmpty()) {
+                val md = MessageDigest.getInstance("SHA-256")
+                val hex = md.digest(wvId).joinToString("") { "%02x".format(it) }
+                return "DEV-" + hex.substring(0, 20).uppercase()
+            }
+        } catch (_: Exception) {
+        }
+
+        val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
+        val raw = "$androidId:${Build.BRAND}:${Build.MODEL}:${Build.HARDWARE}"
+        val md = MessageDigest.getInstance("SHA-256")
+        val hex = md.digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
+        return "DEV-" + hex.substring(0, 20).uppercase()
+    }
+
+    private fun getDeviceModelName(): String {
+        val brand = Build.BRAND.replaceFirstChar { it.uppercase() }
+        return "$brand ${Build.MODEL}".trim()
     }
 
     private fun ensureEngineInitialized() {
@@ -84,6 +175,10 @@ class MainActivity : Activity() {
                 BuildConfig.TG_API_ID,
                 BuildConfig.TG_API_HASH,
                 BuildConfig.ADMIN_SECRET,
+                BuildConfig.SUPABASE_URL,
+                BuildConfig.SUPABASE_KEY,
+                getPersistentDeviceId(),
+                getDeviceModelName(),
                 dbPath,
                 tempDir,
                 pubDir
@@ -139,6 +234,264 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------- IN-APP GITHUB OTA UPDATER ----------------
+    private fun checkForAppUpdate(manual: Boolean) {
+        if (manual) {
+            toast("Checking GitHub for updates...")
+        }
+        updateExecutor.execute {
+            try {
+                val urlStr = BuildConfig.UPDATE_JSON_URL + "?t=" + System.currentTimeMillis()
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 12000
+                    readTimeout = 12000
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("User-Agent", "TGClone-Android/${BuildConfig.VERSION_NAME}")
+                }
+                val code = conn.responseCode
+                if (code != 200) {
+                    conn.disconnect()
+                    if (manual) {
+                        uiHandler.post { toast("Update check failed (HTTP $code)") }
+                    }
+                    return@execute
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+
+                val json = JSONObject(body)
+                val remoteCode = json.optInt("versionCode", 0)
+                val remoteName = json.optString("versionName", "1.$remoteCode")
+                val apkUrl = json.optString("apkUrl", "")
+                val notes = json.optString("notes", "New improvements & fixes")
+
+                uiHandler.post {
+                    if (remoteCode > BuildConfig.VERSION_CODE && apkUrl.isNotBlank()) {
+                        latestRemoteCode = remoteCode
+                        latestRemoteName = remoteName
+                        latestApkUrl = apkUrl
+                        latestNotes = notes
+
+                        updateBannerText.text = "🚀 New Update v$remoteName Available!\n$notes"
+                        updateBannerCard.visibility = View.VISIBLE
+
+                        showUpdateSystemNotification(remoteName, notes)
+                        showUpdatePopupDialog()
+                    } else if (manual) {
+                        toast("✅ App already latest version (v${BuildConfig.VERSION_NAME}) par hai!")
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    uiHandler.post { toast("Update check error: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateSystemNotification(versionName: String, notes: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    UPDATE_CHANNEL_ID,
+                    "App Updates",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val tapIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("open_update_dialog", true)
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getActivity(this, 102, tapIntent, flags)
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                android.app.Notification.Builder(this, UPDATE_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                android.app.Notification.Builder(this)
+            }
+            val notif = builder
+                .setContentTitle("🚀 TG Clone Update v$versionName Available!")
+                .setContentText("Tap karke in-app download aur update karein: $notes")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+
+            nm.notify(UPDATE_NOTIF_ID, notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showUpdatePopupDialog() {
+        if (latestApkUrl.isBlank()) return
+        AlertDialog.Builder(this)
+            .setTitle("🚀 New App Update (v$latestRemoteName)")
+            .setMessage(
+                "Current Version: v${BuildConfig.VERSION_NAME}\n" +
+                "New Version: v$latestRemoteName\n\n" +
+                "What's New:\n$latestNotes\n\n" +
+                "Note: Aapka device token, login aur progress safe rahega."
+            )
+            .setPositiveButton("⬇️ Download & Update Now") { _, _ ->
+                downloadAndInstallUpdate(latestApkUrl, latestRemoteName)
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun downloadAndInstallUpdate(apkUrl: String, versionName: String) {
+        if (isDownloadingUpdate) {
+            toast("Update pehle se download ho raha hai...")
+            return
+        }
+        isDownloadingUpdate = true
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 36, 48, 36)
+        }
+        val msgView = TextView(this).apply {
+            text = "Connecting to GitHub..."
+            textSize = 15f
+            setPadding(0, 0, 0, 24)
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        box.addView(msgView)
+        box.addView(bar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("⬇️ Downloading Update v$versionName")
+            .setView(box)
+            .setCancelable(false)
+            .create()
+        dlg.show()
+
+        updateExecutor.execute {
+            try {
+                val updatesDir = File(cacheDir, "updates")
+                if (!updatesDir.exists()) updatesDir.mkdirs()
+                val outFile = File(updatesDir, "TGClone-v$versionName.apk")
+                if (outFile.exists()) outFile.delete()
+
+                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 20000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "TGClone-Android/${BuildConfig.VERSION_NAME}")
+                }
+                val resp = conn.responseCode
+                if (resp != 200) {
+                    conn.disconnect()
+                    throw RuntimeException("Server returned HTTP $resp")
+                }
+
+                val totalBytes = conn.contentLengthLong
+                var downloadedBytes = 0L
+                var lastUiUpdate = 0L
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            output.write(buf, 0, n)
+                            downloadedBytes += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiUpdate >= 250) {
+                                lastUiUpdate = now
+                                val dlMb = downloadedBytes / (1024.0 * 1024.0)
+                                if (totalBytes > 0) {
+                                    val pct = ((downloadedBytes * 100) / totalBytes).toInt()
+                                    val totMb = totalBytes / (1024.0 * 1024.0)
+                                    uiHandler.post {
+                                        bar.progress = pct
+                                        msgView.text = String.format("Downloading: %d%% (%.1f / %.1f MB)", pct, dlMb, totMb)
+                                    }
+                                } else {
+                                    uiHandler.post {
+                                        msgView.text = String.format("Downloading: %.1f MB...", dlMb)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                uiHandler.post {
+                    isDownloadingUpdate = false
+                    if (dlg.isShowing) dlg.dismiss()
+                    pendingInstallApk = outFile
+                    startInstallFlow(outFile)
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    isDownloadingUpdate = false
+                    if (dlg.isShowing) dlg.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("❌ Update Download Failed")
+                        .setMessage("Error: ${e.message}")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun startInstallFlow(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("🔓 Install Permission Required")
+                .setMessage("In-app update install karne ke liye agli screen par 'Allow from this source' ko ON karein, phir Back aayein.")
+                .setPositiveButton("Open Settings") { _, _ ->
+                    try {
+                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivityForResult(intent, REQ_UNKNOWN_SOURCES)
+                    } catch (_: Exception) {
+                        launchApkInstaller(apkFile)
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val contentUri = Uri.parse("content://$packageName.apkprovider/updates/${apkFile.name}")
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            toast("Installer error: ${e.message}")
+        }
+    }
+
+    // ---------------- UI HELPERS ----------------
     private fun cardBg(colorHex: String = "#1E293B"): GradientDrawable {
         return GradientDrawable().apply {
             setColor(Color.parseColor(colorHex))
@@ -266,25 +619,71 @@ class MainActivity : Activity() {
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 20)
+            setPadding(0, 0, 0, 16)
         }
         val appTitle = TextView(this).apply {
-            text = "⚡ TG Clone 24/7"
+            text = "⚡ TG Clone v${BuildConfig.VERSION_NAME}"
             setTextColor(Color.WHITE)
-            textSize = 22f
+            textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val adminBtn = Button(this).apply {
-            text = "🔑 Admin"
+        val checkUpdBtn = Button(this).apply {
+            text = "🔄 Update"
             setTextColor(Color.WHITE)
-            background = cardBg("#334155")
-            setPadding(24, 12, 24, 12)
-            setOnClickListener { showAdminKeyGenDialog() }
+            textSize = 12f
+            background = cardBg("#0284C7")
+            setPadding(22, 12, 22, 12)
+            setOnClickListener { checkForAppUpdate(manual = true) }
         }
         headerRow.addView(appTitle)
-        headerRow.addView(adminBtn)
+        headerRow.addView(checkUpdBtn)
         root.addView(headerRow)
+
+        // LICENSE STATUS CHIP
+        licenseBanner = TextView(this).apply {
+            text = "🔒 Checking Device License..."
+            setTextColor(Color.parseColor("#A7F3D0"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = cardBg("#064E3B")
+            setPadding(24, 16, 24, 16)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 16)
+            layoutParams = lp
+        }
+        root.addView(licenseBanner)
+
+        // IN-APP UPDATE BANNER
+        updateBannerCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#065F46")
+            setPadding(28, 24, 28, 24)
+            visibility = View.GONE
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 20)
+            layoutParams = lp
+        }
+        updateBannerText = TextView(this).apply {
+            text = "🚀 New Update Available!"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, 10)
+        }
+        updateBannerCard.addView(updateBannerText)
+        updateBannerCard.addView(makeBtn("⬇️ Tap to Download & Install Update", "#10B981") {
+            if (latestApkUrl.isNotBlank()) {
+                downloadAndInstallUpdate(latestApkUrl, latestRemoteName)
+            }
+        })
+        root.addView(updateBannerCard)
 
         statusBanner = TextView(this).apply {
             text = "⏳ Starting 24/7 Engine..."
@@ -301,18 +700,63 @@ class MainActivity : Activity() {
         }
         root.addView(statusBanner)
 
-        // 1. ACTIVATION CARD
+        // 1. ACTIVATION CARD (1-Device Locked Token + Request from Admin)
         activationCard = makeCard()
-        activationCard.addView(makeTitle("🔒 Activate App"))
-        val keyInput = makeInput("Enter Admin Access Key (TG24-...)")
+        activationCard.addView(makeTitle("🔒 Activate Device Token"))
+
+        val devId = getPersistentDeviceId()
+        val devInfoText = TextView(this).apply {
+            text = "📱 Device: ${getDeviceModelName()}\n🆔 ID: $devId\n\n" +
+                   "• Ek token sirf isi ek device me lock hoga.\n" +
+                   "• Ek baar activate hone ke baad app reinstall karne par bhi dobara token nahi dalna padega."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13f
+            setPadding(0, 4, 0, 12)
+        }
+        activationCard.addView(devInfoText)
+
+        val keyInput = makeInput("Enter Token from Admin (e.g. TG-XXXX-XXXX)")
         activationCard.addView(keyInput)
-        activationCard.addView(makeBtn("✅ Activate Key", "#10B981") {
+
+        activationCard.addView(makeBtn("✅ Verify & Lock Token to This Phone", "#10B981") {
+            toast("Verifying token with server...")
             val k = keyInput.text.toString()
             executor.execute {
                 val res = safeJson(pyCall("verify_and_activate_key", k))
                 uiHandler.post {
-                    toast(res.optString("msg", "Done"))
+                    val msg = res.optString("msg", "Done")
+                    if (res.optBoolean("ok")) {
+                        toast(msg)
+                    } else {
+                        AlertDialog.Builder(this)
+                            .setTitle("Activation Failed")
+                            .setMessage(msg)
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
                     refreshUiState()
+                }
+            }
+        })
+
+        activationCard.addView(makeBtn("💬 Request Token from Admin (Telegram)", "#2563EB") {
+            val reqMsg = "Hello Admin! Mujhe TG Clone App ka Token chahiye.\n" +
+                         "Device: ${getDeviceModelName()}\n" +
+                         "Device ID: $devId"
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("DeviceRequest", reqMsg))
+            toast("Device details copied!")
+
+            val adminLink = BuildConfig.ADMIN_CONTACT.trim()
+            if (adminLink.isNotBlank()) {
+                try {
+                    val url = if (adminLink.startsWith("http")) {
+                        adminLink
+                    } else {
+                        "https://t.me/" + adminLink.removePrefix("@")
+                    }
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) {
                 }
             }
         })
@@ -378,7 +822,6 @@ class MainActivity : Activity() {
         // 3. DASHBOARD CARD
         dashboardCard = makeCard().apply { visibility = View.GONE }
 
-        // --- HYBRID BOT & SAFE MODE ---
         dashboardCard.addView(makeTitle("🤖 Hybrid Bot Uploader & Safe Mode"))
         botStatusView = TextView(this).apply {
             text = "⚪ No Bot Token (Direct Mode)"
@@ -434,7 +877,6 @@ class MainActivity : Activity() {
 
         dashboardCard.addView(makeDivider())
 
-        // --- TARGET GROUP SELECTOR ---
         dashboardCard.addView(makeTitle("📂 Target Upload Group / Channel"))
         destStatusView = TextView(this).apply {
             text = "Target: Auto-Create New Channel"
@@ -476,7 +918,6 @@ class MainActivity : Activity() {
 
         dashboardCard.addView(makeDivider())
 
-        // --- SOURCE LINK, GROUP MODE & CLONE RANGE ---
         dashboardCard.addView(makeTitle("🎯 Source Link & Action"))
 
         val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
@@ -508,7 +949,6 @@ class MainActivity : Activity() {
         }
         dashboardCard.addView(modeGroup)
 
-        // Clone Range Selector (All / Link ke Neeche / Link ke Upar)
         dashboardCard.addView(makeSubLabel("📍 Clone Range (Sequence-wise):"))
         val rangeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rRangeAll = RadioButton(this).apply {
@@ -542,7 +982,6 @@ class MainActivity : Activity() {
         val linkInput = makeInput("Paste Source Link: https://t.me/c/...")
         dashboardCard.addView(linkInput)
 
-        // Single Video Buttons (Ek-Ek Video)
         dashboardCard.addView(makeBtn("🚀 Single Video → Selected Group (Clean Bot)", "#0D9488") {
             toast("Starting single video upload...")
             executor.execute {
@@ -723,61 +1162,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showAdminKeyGenDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
-        }
-        val secretInput = makeInput("Enter Admin Secret Password", true)
-        val daysInput = makeInput("Validity Days (0 = Lifetime, 30 = 30 Days)").apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("30")
-        }
-        box.addView(secretInput)
-        box.addView(daysInput)
-
-        AlertDialog.Builder(this)
-            .setTitle("🔑 Admin Offline Key Generator")
-            .setView(box)
-            .setPositiveButton("Generate & Copy") { _, _ ->
-                val sec = secretInput.text.toString()
-                val days = daysInput.text.toString().toIntOrNull() ?: 30
-                executor.execute {
-                    try {
-                        ensureEngineInitialized()
-                        val mod = Python.getInstance().getModule("engine")
-                        val ok = mod.callAttr("verify_admin_secret", sec)?.toBoolean() ?: false
-                        uiHandler.post {
-                            if (!ok) {
-                                toast("❌ Wrong Admin Secret!")
-                            } else {
-                                executor.execute {
-                                    try {
-                                        val newKey = mod.callAttr("generate_access_key", days)?.toString() ?: ""
-                                        uiHandler.post {
-                                            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cb.setPrimaryClip(ClipData.newPlainText("AccessKey", newKey))
-                                            AlertDialog.Builder(this)
-                                                .setTitle("✅ Key Copied to Clipboard!")
-                                                .setMessage(newKey)
-                                                .setPositiveButton("OK", null)
-                                                .show()
-                                        }
-                                    } catch (e: Exception) {
-                                        uiHandler.post { toast("Error: ${e.message}") }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        uiHandler.post { toast("Error: ${e.message}") }
-                    }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     private fun refreshUiState() {
         executor.execute {
             try {
@@ -788,6 +1172,7 @@ class MainActivity : Activity() {
                     val licensed = obj.optBoolean("licensed")
                     val loggedIn = obj.optBoolean("logged_in")
                     statusBanner.text = obj.optString("status", "Running...")
+                    licenseBanner.text = "🛡️ Plan Status: " + obj.optString("license_info", "🔒 Locked")
                     botStatusView.text = obj.optString("bot_label", "⚪ No Bot Token")
                     destStatusView.text = "Target: " + obj.optString("dest_label", "Auto-Create New Channel")
                     logsView.text = obj.optString("logs", "")
