@@ -5,11 +5,14 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -24,16 +27,55 @@ jobs:
           python-version: '3.11'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.4'
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
 
       - name: Build Debug APK
         env:
-          API_ID: ${{ secrets.API_ID }}
-          API_HASH: ${{ secrets.API_HASH }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
-        run: gradle assembleDebug --no-daemon
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ADMIN_CONTACT: ${{ secrets.ADMIN_CONTACT }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Prepare Release APK & version.json
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk TGClone-latest.apk
+          python3 - << 'EOF'
+          import os, json
+          run_num = int(os.environ.get("BUILD_NUMBER", "1"))
+          repo = os.environ.get("REPO_NAME", "patelprerak191-dotcom/tg-clone-app")
+          msg = (os.environ.get("COMMIT_MSG") or "Bug fixes and improvements").strip()
+          data = {
+              "versionCode": run_num,
+              "versionName": f"1.{run_num}",
+              "apkUrl": f"https://github.com/{repo}/releases/download/latest/TGClone-latest.apk",
+              "notes": msg
+          }
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+          print("Generated version.json:", data)
+          EOF
+
+      - name: Publish GitHub Release for In-App Updater
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: TG Clone v1.${{ github.run_number }}
+          body: ${{ github.event.head_commit.message }}
+          make_latest: true
+          files: |
+            TGClone-latest.apk
+            version.json
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
