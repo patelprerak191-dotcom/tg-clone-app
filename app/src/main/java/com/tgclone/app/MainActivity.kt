@@ -562,8 +562,9 @@ class MainActivity : Activity() {
             val contentUri = Uri.parse("content://$packageName.apkprovider/updates/${apkFile.name}")
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, packageName)
             }
             startActivity(installIntent)
         } catch (e: Exception) {
