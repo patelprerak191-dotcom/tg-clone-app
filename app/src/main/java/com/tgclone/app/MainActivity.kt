@@ -47,25 +47,61 @@ class MainActivity : Activity() {
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
+    // Top Bars & Status
     private lateinit var activationCard: LinearLayout
     private lateinit var loginCard: LinearLayout
-    private lateinit var dashboardCard: LinearLayout
+    private lateinit var mainAppShell: LinearLayout
     private lateinit var updateBannerCard: LinearLayout
     private lateinit var updateBannerText: TextView
     private lateinit var statusBanner: TextView
     private lateinit var licenseBanner: TextView
-    private lateinit var botStatusView: TextView
-    private lateinit var destStatusView: TextView
-    private lateinit var safeModeCheck: CheckBox
-    private lateinit var logsView: TextView
-    private lateinit var scanResultView: TextView
-    private lateinit var monitorsContainer: LinearLayout
+    private lateinit var liveProgressCard: LinearLayout
+    private lateinit var liveProgressBar: ProgressBar
+    private lateinit var liveProgressText: TextView
 
+    // Tab Navigation
+    private lateinit var tabBtnClone: Button
+    private lateinit var tabBtnBots: Button
+    private lateinit var tabBtnAccounts: Button
+    private lateinit var tabBtnLogs: Button
+    private lateinit var tabPageClone: LinearLayout
+    private lateinit var tabPageBots: LinearLayout
+    private lateinit var tabPageAccounts: LinearLayout
+    private lateinit var tabPageLogs: LinearLayout
+    private var activeTab = 0
+
+    // Clone Tab Views
+    private lateinit var destStatusView: TextView
+    private lateinit var scanResultView: TextView
     private var selectedMode = "no_topics"
     private var selectedRange = "all"
-    private var lastStateHash = ""
-    private var updatingSafeCheck = false
 
+    // Bots & Filters Tab Views
+    private lateinit var botStatusView: TextView
+    private lateinit var botPoolContainer: LinearLayout
+    private lateinit var safeModeCheck: CheckBox
+    private lateinit var stripMentionsCheck: CheckBox
+    private lateinit var stripLinksCheck: CheckBox
+    private lateinit var findTextInput: EditText
+    private lateinit var replaceTextInput: EditText
+    private lateinit var footerTextInput: EditText
+    private lateinit var onlyVideosCheck: CheckBox
+    private lateinit var skipDuplicatesCheck: CheckBox
+    private lateinit var minSizeInput: EditText
+    private lateinit var dupCountLabel: TextView
+    private var lastBotsSig = ""
+    private var rulesLoadedOnce = false
+
+    // Accounts Tab Views
+    private lateinit var accountsContainer: LinearLayout
+    private var lastAccountsSig = ""
+
+    // Logs & Monitors Tab Views
+    private lateinit var monitorsContainer: LinearLayout
+    private lateinit var logsView: TextView
+    private var lastMonitorsSig = ""
+
+    // Updater State
     private var latestRemoteCode = 0
     private var latestRemoteName = ""
     private var latestApkUrl = ""
@@ -90,16 +126,13 @@ class MainActivity : Activity() {
         installCrashRecorder()
         super.onCreate(savedInstanceState)
 
-        // Build UI immediately so main thread never blocks/ANRs
         buildUi()
         showPreviousCrashIfAny()
 
-        // Initialize Python engine in background thread
         executor.execute {
             ensureEngineInitialized()
         }
 
-        // Start 24/7 foreground service & request permissions safely after UI renders
         uiHandler.postDelayed({
             start24x7Service()
             requestRequiredPermissions()
@@ -116,8 +149,7 @@ class MainActivity : Activity() {
             try {
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
-                val crashFile = File(filesDir, "last_crash.txt")
-                crashFile.writeText(sw.toString().take(3500))
+                File(filesDir, "last_crash.txt").writeText(sw.toString().take(3500))
             } catch (_: Throwable) {
             }
             prevHandler?.uncaughtException(thread, throwable)
@@ -539,24 +571,32 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- UI HELPERS ----------------
-    private fun cardBg(colorHex: String = "#1E293B"): GradientDrawable {
+    // ---------------- STYLING & UI BUILDERS ----------------
+    private fun cardBg(colorHex: String = "#162032", strokeHex: String = "#26354D"): GradientDrawable {
         return GradientDrawable().apply {
             setColor(Color.parseColor(colorHex))
             cornerRadius = 28f
+            setStroke(2, Color.parseColor(strokeHex))
         }
     }
 
-    private fun makeCard(): LinearLayout {
+    private fun pillBg(colorHex: String): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(colorHex))
+            cornerRadius = 999f
+        }
+    }
+
+    private fun makeCard(bgHex: String = "#162032", strokeHex: String = "#26354D"): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg()
-            setPadding(36, 36, 36, 36)
+            background = cardBg(bgHex, strokeHex)
+            setPadding(32, 30, 32, 30)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(0, 0, 0, 28)
+            lp.setMargins(0, 0, 0, 22)
             layoutParams = lp
         }
     }
@@ -567,11 +607,12 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
-                cornerRadius = 20f
+                cornerRadius = 22f
             }
-            setPadding(24, 24, 24, 24)
+            setPadding(24, 22, 24, 22)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -588,11 +629,12 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = 18f
             }
-            setPadding(16, 20, 16, 20)
+            setPadding(16, 18, 16, 18)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
                 setMargins(0, 8, marginRight, 8)
             }
@@ -603,23 +645,23 @@ class MainActivity : Activity() {
     private fun makeInput(hintText: String, isPassword: Boolean = false): EditText {
         return EditText(this).apply {
             hint = hintText
-            setHintTextColor(Color.parseColor("#94A3B8"))
+            setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 14f
             if (isPassword) {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
+                setColor(Color.parseColor("#0B1220"))
                 cornerRadius = 18f
                 setStroke(2, Color.parseColor("#334155"))
             }
-            setPadding(26, 24, 26, 24)
+            setPadding(24, 22, 24, 22)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(0, 8, 0, 12)
+            lp.setMargins(0, 8, 0, 10)
             layoutParams = lp
         }
     }
@@ -627,10 +669,10 @@ class MainActivity : Activity() {
     private fun makeTitle(txt: String): TextView {
         return TextView(this).apply {
             text = txt
-            setTextColor(Color.WHITE)
-            textSize = 17f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 8, 0, 8)
+            setPadding(0, 4, 0, 8)
         }
     }
 
@@ -638,63 +680,105 @@ class MainActivity : Activity() {
         return TextView(this).apply {
             text = txt
             setTextColor(Color.parseColor("#93C5FD"))
-            textSize = 14f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 14, 0, 4)
+            setPadding(0, 12, 0, 4)
         }
     }
 
     private fun makeDivider(): View {
         return View(this).apply {
-            setBackgroundColor(Color.parseColor("#334155"))
+            setBackgroundColor(Color.parseColor("#26354D"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 2
             ).apply {
-                setMargins(0, 22, 0, 18)
+                setMargins(0, 18, 0, 16)
             }
+        }
+    }
+
+    private fun selectTab(idx: Int) {
+        activeTab = idx
+        val tabs = listOf(tabBtnClone, tabBtnBots, tabBtnAccounts, tabBtnLogs)
+        val pages = listOf(tabPageClone, tabPageBots, tabPageAccounts, tabPageLogs)
+        for (i in tabs.indices) {
+            val isSel = (i == idx)
+            tabs[i].background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isSel) "#2563EB" else "#162032"))
+                cornerRadius = 20f
+                if (!isSel) setStroke(2, Color.parseColor("#26354D"))
+            }
+            tabs[i].setTextColor(Color.parseColor(if (isSel) "#FFFFFF" else "#94A3B8"))
+            pages[i].visibility = if (isSel) View.VISIBLE else View.GONE
         }
     }
 
     private fun buildUi() {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#0B1120"))
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 48, 32, 64)
+            setPadding(28, 42, 28, 64)
         }
 
+        // --- TOP BRANDING HEADER ---
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 16)
+            setPadding(4, 0, 4, 14)
         }
-        val appTitle = TextView(this).apply {
-            text = "⚡ TG Clone v${BuildConfig.VERSION_NAME}"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        titleCol.addView(TextView(this).apply {
+            text = "⚡ TG Clone Pro"
+            setTextColor(Color.WHITE)
+            textSize = 21f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME} • Zero-Storage Live RAM Pipe"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 12f
+        })
         val checkUpdBtn = Button(this).apply {
             text = "🔄 Update"
             setTextColor(Color.WHITE)
             textSize = 12f
-            background = cardBg("#0284C7")
-            setPadding(22, 12, 22, 12)
+            isAllCaps = false
+            background = pillBg("#0284C7")
+            setPadding(24, 12, 24, 12)
             setOnClickListener { checkForAppUpdate(manual = true) }
         }
-        headerRow.addView(appTitle)
+        headerRow.addView(titleCol)
         headerRow.addView(checkUpdBtn)
         root.addView(headerRow)
 
+        // --- LICENSE & STORAGE BADGE BAR ---
         licenseBanner = TextView(this).apply {
-            text = "🔒 Checking Device License..."
+            text = "🛡️ Checking Device License..."
             setTextColor(Color.parseColor("#A7F3D0"))
-            textSize = 13f
+            textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            background = cardBg("#064E3B")
-            setPadding(24, 16, 24, 16)
+            background = cardBg("#064E3B", "#059669")
+            setPadding(24, 14, 24, 14)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 14)
+            layoutParams = lp
+        }
+        root.addView(licenseBanner)
+
+        // --- IN-APP UPDATE BANNER ---
+        updateBannerCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#065F46", "#10B981")
+            setPadding(26, 22, 26, 22)
+            visibility = View.GONE
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -702,26 +786,12 @@ class MainActivity : Activity() {
             lp.setMargins(0, 0, 0, 16)
             layoutParams = lp
         }
-        root.addView(licenseBanner)
-
-        updateBannerCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBg("#065F46")
-            setPadding(28, 24, 28, 24)
-            visibility = View.GONE
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.setMargins(0, 0, 0, 20)
-            layoutParams = lp
-        }
         updateBannerText = TextView(this).apply {
             text = "🚀 New Update Available!"
             setTextColor(Color.WHITE)
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, 8)
         }
         updateBannerCard.addView(updateBannerText)
         updateBannerCard.addView(makeBtn("⬇️ Tap to Download & Install Update", "#10B981") {
@@ -731,35 +801,49 @@ class MainActivity : Activity() {
         })
         root.addView(updateBannerCard)
 
+        // --- LIVE STATUS & STREAM PROGRESS CARD ---
+        liveProgressCard = makeCard("#111C33", "#1E3A5F")
         statusBanner = TextView(this).apply {
             text = "⏳ Starting 24/7 Engine..."
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 14f
-            background = cardBg("#1E293B")
-            setPadding(28, 24, 28, 24)
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.setMargins(0, 0, 0, 24)
-            layoutParams = lp
+            setTextColor(Color.parseColor("#E0F2FE"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, 10)
         }
-        root.addView(statusBanner)
+        liveProgressText = TextView(this).apply {
+            text = "💾 Disk Usage: 0 MB (RAM Streaming Ready)"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 12f
+            setPadding(0, 0, 0, 8)
+        }
+        liveProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                16
+            )
+        }
+        liveProgressCard.addView(statusBanner)
+        liveProgressCard.addView(liveProgressText)
+        liveProgressCard.addView(liveProgressBar)
+        root.addView(liveProgressCard)
 
-        // 1. ACTIVATION CARD
+        // ============================================================
+        // 1. ACTIVATION CARD (Shown until Device Token is Activated)
+        // ============================================================
         activationCard = makeCard()
         activationCard.addView(makeTitle("🔒 Activate Device Token"))
 
         val devId = getPersistentDeviceId()
-        val devInfoText = TextView(this).apply {
+        activationCard.addView(TextView(this).apply {
             text = "📱 Device: ${getDeviceModelName()}\n🆔 ID: $devId\n\n" +
                    "• Ek token sirf isi ek device me lock hoga.\n" +
-                   "• Ek baar activate hone ke baad app reinstall karne par bhi dobara token nahi dalna padega."
+                   "• Ek baar activate hone ke baad reinstall par bhi dobara token nahi dalna padega."
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 13f
             setPadding(0, 4, 0, 12)
-        }
-        activationCard.addView(devInfoText)
+        })
 
         val keyInput = makeInput("Enter Token from Admin (e.g. TG-XXXX-XXXX)")
         activationCard.addView(keyInput)
@@ -786,7 +870,7 @@ class MainActivity : Activity() {
         })
 
         activationCard.addView(makeBtn("💬 Request Token from Admin (Telegram)", "#2563EB") {
-            val reqMsg = "Hello Admin! Mujhe TG Clone App ka Token chahiye.\n" +
+            val reqMsg = "Hello Admin! Mujhe TG Clone Pro ka Token chahiye.\n" +
                          "Device: ${getDeviceModelName()}\n" +
                          "Device ID: $devId"
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -808,9 +892,482 @@ class MainActivity : Activity() {
         })
         root.addView(activationCard)
 
-        // 2. LOGIN CARD
+        // ============================================================
+        // 2. INITIAL LOGIN CARD (Shown when Licensed but 0 accounts)
+        // ============================================================
         loginCard = makeCard().apply { visibility = View.GONE }
-        loginCard.addView(makeTitle("📱 Login Telegram Account"))
+        buildOtpLoginForm(loginCard, "📱 Login Telegram Account")
+        root.addView(loginCard)
+
+        // ============================================================
+        // 3. MAIN TABBED SHELL (Shown when Licensed & Logged In)
+        // ============================================================
+        mainAppShell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 18)
+        }
+        tabBtnClone = makeSmallBtn("🎯 Clone", "#2563EB", 1f, 8) { selectTab(0) }
+        tabBtnBots = makeSmallBtn("🤖 Bots & Filter", "#162032", 1.15f, 8) { selectTab(1) }
+        tabBtnAccounts = makeSmallBtn("👤 Accounts", "#162032", 1f, 8) { selectTab(2) }
+        tabBtnLogs = makeSmallBtn("📡 Live/Logs", "#162032", 1f, 0) { selectTab(3) }
+        tabBar.addView(tabBtnClone)
+        tabBar.addView(tabBtnBots)
+        tabBar.addView(tabBtnAccounts)
+        tabBar.addView(tabBtnLogs)
+        mainAppShell.addView(tabBar)
+
+        // -------------------- TAB 0: CLONE & LIVE --------------------
+        tabPageClone = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val destCard = makeCard()
+        destCard.addView(makeTitle("📂 Target Upload Group / Channel"))
+        destStatusView = TextView(this).apply {
+            text = "Target: Auto-Create New Channel"
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        }
+        destCard.addView(destStatusView)
+
+        val destInput = makeInput("Target Group Link / ID / @user (Optional)")
+        destCard.addView(destInput)
+
+        val destRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        destRow.addView(makeSmallBtn("📂 Pick Group", "#7C3AED", 1.2f, 8) {
+            showGroupPickerDialog()
+        })
+        destRow.addView(makeSmallBtn("✅ Set", "#2563EB", 0.9f, 8) {
+            toast("Verifying Group & Bot Admin...")
+            val raw = destInput.text.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_dest_group", raw))
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    refreshUiState()
+                }
+            }
+        })
+        destRow.addView(makeSmallBtn("✖️ Auto", "#475569", 0.8f, 0) {
+            destInput.setText("")
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_dest_group", ""))
+                uiHandler.post {
+                    toast(res.optString("msg", "Auto-Create Set"))
+                    refreshUiState()
+                }
+            }
+        })
+        destCard.addView(destRow)
+        tabPageClone.addView(destCard)
+
+        val actionCard = makeCard()
+        actionCard.addView(makeTitle("🎯 Source Link & Sequence Mode"))
+
+        val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rOnly = RadioButton(this).apply {
+            text = "📌 Only Topic"
+            setTextColor(Color.WHITE)
+            id = View.generateViewId()
+        }
+        val rNoTopic = RadioButton(this).apply {
+            text = "📢 Without Topics Group/Channel"
+            setTextColor(Color.WHITE)
+            id = View.generateViewId()
+            isChecked = true
+        }
+        val rAllTopic = RadioButton(this).apply {
+            text = "🗂️ Group With All Topics"
+            setTextColor(Color.WHITE)
+            id = View.generateViewId()
+        }
+        modeGroup.addView(rOnly)
+        modeGroup.addView(rNoTopic)
+        modeGroup.addView(rAllTopic)
+        modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            selectedMode = when (checkedId) {
+                rOnly.id -> "only_topic"
+                rAllTopic.id -> "all_topics"
+                else -> "no_topics"
+            }
+        }
+        actionCard.addView(modeGroup)
+
+        actionCard.addView(makeSubLabel("📍 Clone Range (Sequence-wise):"))
+        val rangeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rRangeAll = RadioButton(this).apply {
+            text = "🌐 Poora Group / Topic (All)"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            id = View.generateViewId()
+            isChecked = true
+        }
+        val rRangeBelow = RadioButton(this).apply {
+            text = "⬇️ Is Link ke Neeche (Link → End)"
+            setTextColor(Color.parseColor("#86EFAC"))
+            id = View.generateViewId()
+        }
+        val rRangeAbove = RadioButton(this).apply {
+            text = "⬆️ Is Link ke Upar (Start → Link)"
+            setTextColor(Color.parseColor("#FDE68A"))
+            id = View.generateViewId()
+        }
+        rangeGroup.addView(rRangeAll)
+        rangeGroup.addView(rRangeBelow)
+        rangeGroup.addView(rRangeAbove)
+        rangeGroup.setOnCheckedChangeListener { _, checkedId ->
+            selectedRange = when (checkedId) {
+                rRangeBelow.id -> "below"
+                rRangeAbove.id -> "above"
+                else -> "all"
+            }
+        }
+        actionCard.addView(rangeGroup)
+
+        val linkInput = makeInput("Paste Source Link: https://t.me/c/...")
+        actionCard.addView(linkInput)
+
+        actionCard.addView(makeBtn("⚡ Single Video → Target Group (RAM Pipe)", "#0D9488") {
+            toast("Starting zero-storage RAM stream...")
+            executor.execute {
+                val res = safeJson(pyCall("ui_single_to_group", linkInput.text.toString()))
+                uiHandler.post { toast(res.optString("msg", "Done")) }
+            }
+        })
+
+        actionCard.addView(makeBtn("⬇️ Save Single Video to Phone Gallery/Downloads", "#0284C7") {
+            executor.execute {
+                val res = safeJson(pyCall("ui_single_download", linkInput.text.toString()))
+                uiHandler.post { toast(res.optString("msg", "Done")) }
+            }
+        })
+
+        scanResultView = TextView(this).apply {
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 13f
+            visibility = View.GONE
+            setPadding(0, 10, 0, 10)
+        }
+        actionCard.addView(scanResultView)
+
+        lateinit var confirmCloneBtn: Button
+
+        actionCard.addView(makeBtn("🔍 Scan & Preview Clone", "#2563EB") {
+            toast("Scanning messages...")
+            executor.execute {
+                val res = safeJson(
+                    pyCall("ui_scan_clone", selectedMode, selectedRange, linkInput.text.toString())
+                )
+                uiHandler.post {
+                    if (res.optBoolean("ok")) {
+                        scanResultView.text = res.optString("msg")
+                        scanResultView.visibility = View.VISIBLE
+                        confirmCloneBtn.visibility = View.VISIBLE
+                    } else {
+                        toast(res.optString("msg", "Scan failed"))
+                    }
+                }
+            }
+        })
+
+        confirmCloneBtn = makeBtn("✅ Confirm & Start RAM Stream Clone", "#10B981") {
+            toast("Starting Clone...")
+            executor.execute {
+                val res = safeJson(pyCall("ui_confirm_clone"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    scanResultView.visibility = View.GONE
+                    confirmCloneBtn.visibility = View.GONE
+                    refreshUiState()
+                }
+            }
+        }.apply { visibility = View.GONE }
+        actionCard.addView(confirmCloneBtn)
+
+        actionCard.addView(makeBtn("📡 Start 24/7 Live Monitor (Auto-Resume on Reboot)", "#7C3AED") {
+            toast("Setting up 24/7 Monitor...")
+            executor.execute {
+                val res = safeJson(
+                    pyCall("ui_add_monitor", selectedMode, selectedRange, linkInput.text.toString())
+                )
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    refreshUiState()
+                }
+            }
+        })
+
+        val ctrlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 12, 0, 4)
+        }
+        ctrlRow.addView(makeSmallBtn("⏸️ Pause", "#D97706", 1f, 8) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "pause"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Paused"))
+                    refreshUiState()
+                }
+            }
+        })
+        ctrlRow.addView(makeSmallBtn("▶️ Resume", "#059669", 1f, 8) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "resume"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Resumed"))
+                    refreshUiState()
+                }
+            }
+        })
+        ctrlRow.addView(makeSmallBtn("🛑 Stop", "#DC2626", 1f, 0) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_task_control", "stop"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Stopped"))
+                    refreshUiState()
+                }
+            }
+        })
+        actionCard.addView(ctrlRow)
+        tabPageClone.addView(actionCard)
+        mainAppShell.addView(tabPageClone)
+
+        // -------------------- TAB 1: MULTI-BOT POOL, CAPTION & FILTERS --------------------
+        tabPageBots = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        // 1A. Multi-Bot Upload Pool
+        val botCard = makeCard()
+        botCard.addView(makeTitle("🤖 Multi-Bot Upload Pool (Round-Robin)"))
+        botStatusView = TextView(this).apply {
+            text = "⚡ Direct RAM Pipe (No Bot)"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        }
+        botCard.addView(botStatusView)
+
+        botPoolContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        botCard.addView(botPoolContainer)
+
+        val botTokenInput = makeInput("Add @BotFather Token (123456:ABC...)")
+        botCard.addView(botTokenInput)
+
+        val botRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        botRow.addView(makeSmallBtn("➕ Add Bot to Pool", "#059669", 1.5f, 10) {
+            toast("Connecting Bot...")
+            val tok = botTokenInput.text.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_bot_token", tok))
+                uiHandler.post {
+                    toast(res.optString("msg", "Done"))
+                    if (res.optBoolean("ok")) botTokenInput.setText("")
+                    refreshUiState()
+                }
+            }
+        })
+        botRow.addView(makeSmallBtn("🗑️ Clear All", "#475569", 1f, 0) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_clear_bot_token"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Cleared"))
+                    refreshUiState()
+                }
+            }
+        })
+        botCard.addView(botRow)
+
+        safeModeCheck = CheckBox(this).apply {
+            text = "🛡️ Safe Mode (3 Conn + 5m Auto Rest / 25 Videos)"
+            setTextColor(Color.parseColor("#FDE68A"))
+            textSize = 13f
+            isChecked = true
+            setPadding(8, 12, 8, 4)
+            setOnCheckedChangeListener { _, checked ->
+                executor.execute {
+                    val res = safeJson(pyCall("ui_set_safe_mode", checked.toString()))
+                    uiHandler.post { toast(res.optString("msg", "Updated")) }
+                }
+            }
+        }
+        botCard.addView(safeModeCheck)
+        tabPageBots.addView(botCard)
+
+        // 1B. Smart Caption Cleaner & Auto-Branding
+        val capCard = makeCard()
+        capCard.addView(makeTitle("✍️ Smart Caption Cleaner & Auto-Branding"))
+        stripMentionsCheck = CheckBox(this).apply {
+            text = "🧹 Auto-Remove @usernames from captions"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+        }
+        stripLinksCheck = CheckBox(this).apply {
+            text = "🔗 Auto-Remove https:// & t.me links"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+        }
+        findTextInput = makeInput("Find word / @old_channel (Optional)")
+        replaceTextInput = makeInput("Replace with (Optional)")
+        footerTextInput = makeInput("Custom Footer / Branding (e.g. Uploaded by @MyChannel)")
+
+        capCard.addView(stripMentionsCheck)
+        capCard.addView(stripLinksCheck)
+        capCard.addView(findTextInput)
+        capCard.addView(replaceTextInput)
+        capCard.addView(footerTextInput)
+        capCard.addView(makeBtn("💾 Save Caption & Branding Rules", "#2563EB") {
+            val sl = stripLinksCheck.isChecked.toString()
+            val sm = stripMentionsCheck.isChecked.toString()
+            val ft = findTextInput.text.toString()
+            val rt = replaceTextInput.text.toString()
+            val fo = footerTextInput.text.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_caption_rules", sl, sm, ft, rt, fo))
+                uiHandler.post { toast(res.optString("msg", "Saved")) }
+            }
+        })
+        tabPageBots.addView(capCard)
+
+        // 1C. Media Filters & Duplicate Skipper
+        val fltCard = makeCard()
+        fltCard.addView(makeTitle("🎛️ Media Filters & Duplicate Skipper"))
+        onlyVideosCheck = CheckBox(this).apply {
+            text = "🎬 Only Videos Mode (Skip text, photos, stickers)"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+        }
+        skipDuplicatesCheck = CheckBox(this).apply {
+            text = "♻️ Skip Duplicate Videos (Auto-dedupe)"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            isChecked = true
+        }
+        minSizeInput = makeInput("Min Video Size in MB (e.g. 5 to skip short promos)").apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        dupCountLabel = TextView(this).apply {
+            text = "Tracked Unique Media IDs: 0"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(4, 4, 4, 8)
+        }
+        fltCard.addView(onlyVideosCheck)
+        fltCard.addView(skipDuplicatesCheck)
+        fltCard.addView(minSizeInput)
+        fltCard.addView(dupCountLabel)
+
+        val fltRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fltRow.addView(makeSmallBtn("💾 Save Filters", "#059669", 1.3f, 10) {
+            val ov = onlyVideosCheck.isChecked.toString()
+            val ms = minSizeInput.text.toString()
+            val sd = skipDuplicatesCheck.isChecked.toString()
+            executor.execute {
+                val res = safeJson(pyCall("ui_set_filters", ov, ms, sd))
+                uiHandler.post { toast(res.optString("msg", "Saved")) }
+            }
+        })
+        fltRow.addView(makeSmallBtn("🧹 Clear History", "#475569", 1f, 0) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_clear_duplicate_history"))
+                uiHandler.post {
+                    toast(res.optString("msg", "Cleared"))
+                    refreshUiState()
+                }
+            }
+        })
+        fltCard.addView(fltRow)
+        tabPageBots.addView(fltCard)
+        mainAppShell.addView(tabPageBots)
+
+        // -------------------- TAB 2: MULTI-ACCOUNT & BACKUP --------------------
+        tabPageAccounts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        val accListCard = makeCard()
+        accListCard.addView(makeTitle("👥 Multi-Account Switcher (1-Tap Switch)"))
+        accListCard.addView(TextView(this).apply {
+            text = "Spare Telegram accounts save rakhein aur FloodWait aane par 1 tap me switch karein:"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, 0, 0, 10)
+        })
+        accountsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        accListCard.addView(accountsContainer)
+        tabPageAccounts.addView(accListCard)
+
+        val addAccCard = makeCard()
+        buildOtpLoginForm(addAccCard, "➕ Add Another Telegram Account")
+        tabPageAccounts.addView(addAccCard)
+
+        val backupCard = makeCard()
+        backupCard.addView(makeTitle("💾 Settings & Monitors Backup"))
+        backupCard.addView(TextView(this).apply {
+            text = "Apne 24/7 Monitors, Bot Pool, Caption Rules aur Filters ka backup copy ya restore karein:"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, 0, 0, 10)
+        })
+        val bkpRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bkpRow.addView(makeSmallBtn("📤 Copy Backup", "#2563EB", 1f, 10) {
+            executor.execute {
+                val res = safeJson(pyCall("ui_export_backup"))
+                uiHandler.post {
+                    val bkp = res.optString("backup", "")
+                    if (bkp.isNotBlank()) {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("TGCloneBackup", bkp))
+                        toast("✅ Backup JSON copied to clipboard!")
+                    }
+                }
+            }
+        })
+        bkpRow.addView(makeSmallBtn("📥 Restore Backup", "#059669", 1f, 0) {
+            showRestoreBackupDialog()
+        })
+        backupCard.addView(bkpRow)
+        tabPageAccounts.addView(backupCard)
+        mainAppShell.addView(tabPageAccounts)
+
+        // -------------------- TAB 3: 24/7 MONITORS & LOGS --------------------
+        tabPageLogs = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        val monCard = makeCard()
+        monCard.addView(makeTitle("📡 Active 24/7 Live Monitors"))
+        monitorsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        monCard.addView(monitorsContainer)
+        tabPageLogs.addView(monCard)
+
+        val logCard = makeCard("#0D1526", "#1E293B")
+        logCard.addView(makeTitle("📟 Live Activity Logs"))
+        logsView = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            text = "Waiting for engine..."
+        }
+        logCard.addView(logsView)
+        tabPageLogs.addView(logCard)
+        mainAppShell.addView(tabPageLogs)
+
+        root.addView(mainAppShell)
+
+        scroll.addView(root)
+        setContentView(scroll)
+        selectTab(0)
+    }
+
+    private fun buildOtpLoginForm(container: LinearLayout, heading: String) {
+        container.addView(makeTitle(heading))
 
         val hasBuiltInApi = BuildConfig.TG_API_ID.trim().let { it.isNotEmpty() && it != "0" } &&
                             BuildConfig.TG_API_HASH.trim().isNotEmpty()
@@ -819,21 +1376,20 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             visibility = if (hasBuiltInApi) View.GONE else View.VISIBLE
         }
-        val apiHelpText = TextView(this).apply {
+        apiBox.addView(TextView(this).apply {
             text = if (hasBuiltInApi) {
-                "⚙️ Optional: Apna custom API ID / Hash use karne ke liye bharein:"
+                "⚙️ Optional: Custom my.telegram.org API ID / Hash:"
             } else {
-                "⚠️ APK me API ID / Hash empty hai! my.telegram.org se lekar neeche dalein (1 baar save hoga):"
+                "⚠️ APK me API ID / Hash empty hai! my.telegram.org se lekar dalein:"
             }
             setTextColor(Color.parseColor("#FDE68A"))
             textSize = 12f
             setPadding(0, 4, 0, 6)
-        }
-        val apiIdInput = makeInput("Enter Telegram API ID (numbers, e.g. 24159876)").apply {
+        })
+        val apiIdInput = makeInput("Telegram API ID (numbers, e.g. 24159876)").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
-        val apiHashInput = makeInput("Enter Telegram API Hash (32-char code)")
-        apiBox.addView(apiHelpText)
+        val apiHashInput = makeInput("Telegram API Hash (32-char code)")
         apiBox.addView(apiIdInput)
         apiBox.addView(apiHashInput)
 
@@ -841,7 +1397,8 @@ class MainActivity : Activity() {
             text = if (hasBuiltInApi) "⚙️ Custom API ID / Hash (Optional)" else "🔑 API ID & Hash Required"
             setTextColor(Color.parseColor("#93C5FD"))
             textSize = 12f
-            background = cardBg("#0F172A")
+            isAllCaps = false
+            background = cardBg("#0B1220", "#334155")
             setPadding(20, 12, 20, 12)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -888,6 +1445,12 @@ class MainActivity : Activity() {
                         twoFaInput.visibility = View.VISIBLE
                         verify2faBtn.visibility = View.VISIBLE
                     }
+                    if (res.optBoolean("ok") && !res.optBoolean("need_2fa")) {
+                        phoneInput.setText("")
+                        otpInput.setText("")
+                        otpInput.visibility = View.GONE
+                        verifyOtpBtn.visibility = View.GONE
+                    }
                     refreshUiState()
                 }
             }
@@ -899,319 +1462,48 @@ class MainActivity : Activity() {
                 val res = safeJson(pyCall("ui_verify_2fa", twoFaInput.text.toString()))
                 uiHandler.post {
                     toast(res.optString("msg", "Done"))
-                    refreshUiState()
-                }
-            }
-        }.apply { visibility = View.GONE }
-
-        loginCard.addView(toggleApiBtn)
-        loginCard.addView(apiBox)
-        loginCard.addView(phoneInput)
-        loginCard.addView(sendOtpBtn)
-        loginCard.addView(otpInput)
-        loginCard.addView(verifyOtpBtn)
-        loginCard.addView(twoFaInput)
-        loginCard.addView(verify2faBtn)
-        root.addView(loginCard)
-
-        // 3. DASHBOARD CARD
-        dashboardCard = makeCard().apply { visibility = View.GONE }
-
-        dashboardCard.addView(makeTitle("🤖 Hybrid Bot Uploader & Safe Mode"))
-        botStatusView = TextView(this).apply {
-            text = "⚪ No Bot Token (Direct Mode)"
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 13f
-            setPadding(0, 0, 0, 8)
-        }
-        dashboardCard.addView(botStatusView)
-
-        val botTokenInput = makeInput("Paste @BotFather Token (123456:ABC...)")
-        dashboardCard.addView(botTokenInput)
-
-        val botRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        botRow.addView(makeSmallBtn("💾 Save Bot", "#059669", 1.5f, 12) {
-            toast("Connecting Bot...")
-            val tok = botTokenInput.text.toString()
-            executor.execute {
-                val res = safeJson(pyCall("ui_set_bot_token", tok))
-                uiHandler.post {
-                    toast(res.optString("msg", "Done"))
-                    if (res.optBoolean("ok")) botTokenInput.setText("")
-                    refreshUiState()
-                }
-            }
-        })
-        botRow.addView(makeSmallBtn("✖️ Remove", "#475569", 1f, 0) {
-            executor.execute {
-                val res = safeJson(pyCall("ui_clear_bot_token"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Removed"))
-                    refreshUiState()
-                }
-            }
-        })
-        dashboardCard.addView(botRow)
-
-        safeModeCheck = CheckBox(this).apply {
-            text = "🛡️ Safe Mode (2-3 Conn + 5m Auto Rest / 25 Videos)"
-            setTextColor(Color.parseColor("#FDE68A"))
-            textSize = 13f
-            isChecked = true
-            setPadding(8, 14, 8, 8)
-            setOnCheckedChangeListener { _, checked ->
-                if (!updatingSafeCheck) {
-                    executor.execute {
-                        val res = safeJson(pyCall("ui_set_safe_mode", checked.toString()))
-                        uiHandler.post { toast(res.optString("msg", "Updated")) }
-                    }
-                }
-            }
-        }
-        dashboardCard.addView(safeModeCheck)
-
-        dashboardCard.addView(makeDivider())
-
-        dashboardCard.addView(makeTitle("📂 Target Upload Group / Channel"))
-        destStatusView = TextView(this).apply {
-            text = "Target: Auto-Create New Channel"
-            setTextColor(Color.parseColor("#93C5FD"))
-            textSize = 13f
-            setPadding(0, 0, 0, 8)
-        }
-        dashboardCard.addView(destStatusView)
-
-        val destInput = makeInput("Target Group Link / ID / @user (Optional)")
-        dashboardCard.addView(destInput)
-
-        val destRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        destRow.addView(makeSmallBtn("📂 Pick Group", "#7C3AED", 1.2f, 10) {
-            showGroupPickerDialog()
-        })
-        destRow.addView(makeSmallBtn("✅ Set", "#2563EB", 0.9f, 10) {
-            toast("Verifying Group & Bot Admin...")
-            val raw = destInput.text.toString()
-            executor.execute {
-                val res = safeJson(pyCall("ui_set_dest_group", raw))
-                uiHandler.post {
-                    toast(res.optString("msg", "Done"))
-                    refreshUiState()
-                }
-            }
-        })
-        destRow.addView(makeSmallBtn("✖️ Auto", "#475569", 0.8f, 0) {
-            destInput.setText("")
-            executor.execute {
-                val res = safeJson(pyCall("ui_set_dest_group", ""))
-                uiHandler.post {
-                    toast(res.optString("msg", "Auto-Create Set"))
-                    refreshUiState()
-                }
-            }
-        })
-        dashboardCard.addView(destRow)
-
-        dashboardCard.addView(makeDivider())
-
-        dashboardCard.addView(makeTitle("🎯 Source Link & Action"))
-
-        val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        val rOnly = RadioButton(this).apply {
-            text = "📌 Only Topic"
-            setTextColor(Color.WHITE)
-            id = View.generateViewId()
-        }
-        val rNoTopic = RadioButton(this).apply {
-            text = "📢 Without Topics Group/Channel"
-            setTextColor(Color.WHITE)
-            id = View.generateViewId()
-            isChecked = true
-        }
-        val rAllTopic = RadioButton(this).apply {
-            text = "🗂️ Group With All Topics"
-            setTextColor(Color.WHITE)
-            id = View.generateViewId()
-        }
-        modeGroup.addView(rOnly)
-        modeGroup.addView(rNoTopic)
-        modeGroup.addView(rAllTopic)
-        modeGroup.setOnCheckedChangeListener { _, checkedId ->
-            selectedMode = when (checkedId) {
-                rOnly.id -> "only_topic"
-                rAllTopic.id -> "all_topics"
-                else -> "no_topics"
-            }
-        }
-        dashboardCard.addView(modeGroup)
-
-        dashboardCard.addView(makeSubLabel("📍 Clone Range (Sequence-wise):"))
-        val rangeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        val rRangeAll = RadioButton(this).apply {
-            text = "🌐 Poora Group / Topic (All)"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            id = View.generateViewId()
-            isChecked = true
-        }
-        val rRangeBelow = RadioButton(this).apply {
-            text = "⬇️ Is Link ke Neeche (Link → End)"
-            setTextColor(Color.parseColor("#86EFAC"))
-            id = View.generateViewId()
-        }
-        val rRangeAbove = RadioButton(this).apply {
-            text = "⬆️ Is Link ke Upar (Start → Link)"
-            setTextColor(Color.parseColor("#FDE68A"))
-            id = View.generateViewId()
-        }
-        rangeGroup.addView(rRangeAll)
-        rangeGroup.addView(rRangeBelow)
-        rangeGroup.addView(rRangeAbove)
-        rangeGroup.setOnCheckedChangeListener { _, checkedId ->
-            selectedRange = when (checkedId) {
-                rRangeBelow.id -> "below"
-                rRangeAbove.id -> "above"
-                else -> "all"
-            }
-        }
-        dashboardCard.addView(rangeGroup)
-
-        val linkInput = makeInput("Paste Source Link: https://t.me/c/...")
-        dashboardCard.addView(linkInput)
-
-        dashboardCard.addView(makeBtn("🚀 Single Video → Selected Group (Clean Bot)", "#0D9488") {
-            toast("Starting single video upload...")
-            executor.execute {
-                val res = safeJson(pyCall("ui_single_to_group", linkInput.text.toString()))
-                uiHandler.post { toast(res.optString("msg", "Done")) }
-            }
-        })
-
-        dashboardCard.addView(makeBtn("⬇️ Save Single Video to Phone (10s Cooldown)", "#0284C7") {
-            executor.execute {
-                val res = safeJson(pyCall("ui_single_download", linkInput.text.toString()))
-                uiHandler.post { toast(res.optString("msg", "Done")) }
-            }
-        })
-
-        scanResultView = TextView(this).apply {
-            setTextColor(Color.parseColor("#FBBF24"))
-            textSize = 14f
-            visibility = View.GONE
-            setPadding(0, 8, 0, 8)
-        }
-        dashboardCard.addView(scanResultView)
-
-        lateinit var confirmCloneBtn: Button
-
-        dashboardCard.addView(makeBtn("🔍 Scan & Preview Clone", "#2563EB") {
-            toast("Scanning messages...")
-            executor.execute {
-                val res = safeJson(
-                    pyCall("ui_scan_clone", selectedMode, selectedRange, linkInput.text.toString())
-                )
-                uiHandler.post {
                     if (res.optBoolean("ok")) {
-                        scanResultView.text = res.optString("msg")
-                        scanResultView.visibility = View.VISIBLE
-                        confirmCloneBtn.visibility = View.VISIBLE
-                    } else {
-                        toast(res.optString("msg", "Scan failed"))
+                        phoneInput.setText("")
+                        otpInput.setText("")
+                        twoFaInput.setText("")
+                        otpInput.visibility = View.GONE
+                        verifyOtpBtn.visibility = View.GONE
+                        twoFaInput.visibility = View.GONE
+                        verify2faBtn.visibility = View.GONE
                     }
-                }
-            }
-        })
-
-        confirmCloneBtn = makeBtn("✅ Confirm & Start Clone", "#10B981") {
-            toast("Starting Clone...")
-            executor.execute {
-                val res = safeJson(pyCall("ui_confirm_clone"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Done"))
-                    scanResultView.visibility = View.GONE
-                    confirmCloneBtn.visibility = View.GONE
                     refreshUiState()
                 }
             }
         }.apply { visibility = View.GONE }
-        dashboardCard.addView(confirmCloneBtn)
 
-        dashboardCard.addView(makeBtn("📡 Start 24/7 Live Monitor", "#7C3AED") {
-            toast("Setting up 24/7 Monitor...")
-            executor.execute {
-                val res = safeJson(
-                    pyCall("ui_add_monitor", selectedMode, selectedRange, linkInput.text.toString())
-                )
-                uiHandler.post {
-                    toast(res.optString("msg", "Done"))
-                    refreshUiState()
+        container.addView(toggleApiBtn)
+        container.addView(apiBox)
+        container.addView(phoneInput)
+        container.addView(sendOtpBtn)
+        container.addView(otpInput)
+        container.addView(verifyOtpBtn)
+        container.addView(twoFaInput)
+        container.addView(verify2faBtn)
+    }
+
+    private fun showRestoreBackupDialog() {
+        val inp = makeInput("Paste Backup JSON here...")
+        AlertDialog.Builder(this)
+            .setTitle("📥 Restore Backup")
+            .setView(inp)
+            .setPositiveButton("Restore") { _, _ ->
+                val raw = inp.text.toString()
+                executor.execute {
+                    val res = safeJson(pyCall("ui_import_backup", raw))
+                    uiHandler.post {
+                        toast(res.optString("msg", "Done"))
+                        rulesLoadedOnce = false
+                        refreshUiState()
+                    }
                 }
             }
-        })
-
-        val ctrlRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 14, 0, 10)
-        }
-        ctrlRow.addView(makeSmallBtn("⏸️ Pause", "#D97706", 1f, 10) {
-            executor.execute {
-                val res = safeJson(pyCall("ui_task_control", "pause"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Paused"))
-                    refreshUiState()
-                }
-            }
-        })
-        ctrlRow.addView(makeSmallBtn("▶️ Resume", "#059669", 1f, 10) {
-            executor.execute {
-                val res = safeJson(pyCall("ui_task_control", "resume"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Resumed"))
-                    refreshUiState()
-                }
-            }
-        })
-        ctrlRow.addView(makeSmallBtn("🛑 Stop", "#DC2626", 1f, 0) {
-            executor.execute {
-                val res = safeJson(pyCall("ui_task_control", "stop"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Stopped"))
-                    refreshUiState()
-                }
-            }
-        })
-        dashboardCard.addView(ctrlRow)
-
-        dashboardCard.addView(makeBtn("🔓 Logout Telegram Account", "#475569") {
-            executor.execute {
-                val res = safeJson(pyCall("ui_logout"))
-                uiHandler.post {
-                    toast(res.optString("msg", "Logged out"))
-                    refreshUiState()
-                }
-            }
-        })
-        root.addView(dashboardCard)
-
-        // 4. MONITORS CARD
-        val monCard = makeCard()
-        monCard.addView(makeTitle("📡 Active 24/7 Monitors"))
-        monitorsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        monCard.addView(monitorsContainer)
-        root.addView(monCard)
-
-        // 5. LOGS CARD
-        val logCard = makeCard()
-        logCard.addView(makeTitle("📟 Live Activity Logs"))
-        logsView = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            text = "Waiting for engine..."
-        }
-        logCard.addView(logsView)
-        root.addView(logCard)
-
-        scroll.addView(root)
-        setContentView(scroll)
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showGroupPickerDialog() {
@@ -1267,26 +1559,182 @@ class MainActivity : Activity() {
                     val licensed = obj.optBoolean("licensed")
                     val loggedIn = obj.optBoolean("logged_in")
                     statusBanner.text = obj.optString("status", "Running...")
-                    licenseBanner.text = "🛡️ Plan Status: " + obj.optString("license_info", "🔒 Locked")
-                    botStatusView.text = obj.optString("bot_label", "⚪ No Bot Token")
+                    licenseBanner.text = "🛡️ Plan: " + obj.optString("license_info", "🔒 Locked") + "  •  💾 Storage: 0 MB (RAM Pipe)"
+
+                    val pct = obj.optInt("progress_pct", 0)
+                    val pdet = obj.optString("progress_detail", "")
+                    liveProgressBar.progress = pct
+                    if (pdet.isNotBlank()) {
+                        liveProgressText.text = pdet
+                    }
+
+                    botStatusView.text = obj.optString("bot_label", "⚡ Direct RAM Pipe")
                     destStatusView.text = "Target: " + obj.optString("dest_label", "Auto-Create New Channel")
                     logsView.text = obj.optString("logs", "")
-
-                    val safeOn = obj.optBoolean("safe_mode", true)
-                    if (safeModeCheck.isChecked != safeOn) {
-                        updatingSafeCheck = true
-                        safeModeCheck.isChecked = safeOn
-                        updatingSafeCheck = false
-                    }
+                    dupCountLabel.text = "Tracked Unique Media IDs: " + obj.optInt("seen_count", 0)
 
                     activationCard.visibility = if (!licensed) View.VISIBLE else View.GONE
                     loginCard.visibility = if (licensed && !loggedIn) View.VISIBLE else View.GONE
-                    dashboardCard.visibility = if (licensed && loggedIn) View.VISIBLE else View.GONE
+                    mainAppShell.visibility = if (licensed && loggedIn) View.VISIBLE else View.GONE
 
+                    // Hydrate saved Caption Rules & Filters once on load
+                    if (!rulesLoadedOnce) {
+                        rulesLoadedOnce = true
+                        safeModeCheck.isChecked = obj.optBoolean("safe_mode", true)
+                        val cr = obj.optJSONObject("caption_rules")
+                        if (cr != null) {
+                            stripMentionsCheck.isChecked = cr.optBoolean("strip_mentions", false)
+                            stripLinksCheck.isChecked = cr.optBoolean("strip_links", false)
+                            findTextInput.setText(cr.optString("find_text", ""))
+                            replaceTextInput.setText(cr.optString("replace_text", ""))
+                            footerTextInput.setText(cr.optString("footer", ""))
+                        }
+                        val fl = obj.optJSONObject("filters")
+                        if (fl != null) {
+                            onlyVideosCheck.isChecked = fl.optBoolean("only_videos", false)
+                            skipDuplicatesCheck.isChecked = fl.optBoolean("skip_duplicates", true)
+                            val ms = fl.optDouble("min_size_mb", 0.0)
+                            if (ms > 0) minSizeInput.setText(ms.toInt().toString())
+                        }
+                    }
+
+                    // Render Bot Pool list
+                    val botsArr = obj.optJSONArray("bot_usernames") ?: JSONArray()
+                    val bSig = botsArr.toString()
+                    if (bSig != lastBotsSig) {
+                        lastBotsSig = bSig
+                        botPoolContainer.removeAllViews()
+                        for (i in 0 until botsArr.length()) {
+                            val uname = botsArr.getString(i)
+                            val row = LinearLayout(this).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                background = cardBg("#0B1220", "#1E3A5F")
+                                setPadding(22, 12, 16, 12)
+                                val lp = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                )
+                                lp.setMargins(0, 4, 0, 6)
+                                layoutParams = lp
+                            }
+                            row.addView(TextView(this).apply {
+                                text = "🤖 @$uname (Active in Pool)"
+                                setTextColor(Color.parseColor("#A7F3D0"))
+                                textSize = 13f
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            })
+                            val rmBtn = Button(this).apply {
+                                text = "✖️"
+                                setTextColor(Color.WHITE)
+                                textSize = 12f
+                                background = pillBg("#DC2626")
+                                setPadding(18, 6, 18, 6)
+                                setOnClickListener {
+                                    executor.execute {
+                                        val res = safeJson(pyCall("ui_remove_bot_token", uname))
+                                        uiHandler.post {
+                                            toast(res.optString("msg", "Removed"))
+                                            refreshUiState()
+                                        }
+                                    }
+                                }
+                            }
+                            row.addView(rmBtn)
+                            botPoolContainer.addView(row)
+                        }
+                    }
+
+                    // Render Saved Multi-Accounts list
+                    val accsArr = obj.optJSONArray("accounts") ?: JSONArray()
+                    val aSig = accsArr.toString()
+                    if (aSig != lastAccountsSig) {
+                        lastAccountsSig = aSig
+                        accountsContainer.removeAllViews()
+                        if (accsArr.length() == 0) {
+                            accountsContainer.addView(TextView(this).apply {
+                                text = "No saved accounts."
+                                setTextColor(Color.parseColor("#94A3B8"))
+                            })
+                        } else {
+                            for (i in 0 until accsArr.length()) {
+                                val a = accsArr.getJSONObject(i)
+                                val aid = a.getString("id")
+                                val aname = a.optString("name", aid)
+                                val aphone = a.optString("phone", "")
+                                val isAct = a.optBoolean("active", false)
+
+                                val row = LinearLayout(this).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    background = cardBg(
+                                        if (isAct) "#064E3B" else "#0B1220",
+                                        if (isAct) "#10B981" else "#26354D"
+                                    )
+                                    setPadding(22, 16, 18, 16)
+                                    val lp = LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.MATCH_PARENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT
+                                    )
+                                    lp.setMargins(0, 6, 0, 6)
+                                    layoutParams = lp
+                                }
+                                row.addView(TextView(this).apply {
+                                    text = (if (isAct) "🟢 " else "⚪ ") + "$aname\n$aphone"
+                                    setTextColor(Color.WHITE)
+                                    textSize = 13f
+                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                if (!isAct) {
+                                    row.addView(Button(this).apply {
+                                        text = "Switch"
+                                        setTextColor(Color.WHITE)
+                                        textSize = 12f
+                                        isAllCaps = false
+                                        background = pillBg("#2563EB")
+                                        setPadding(20, 8, 20, 8)
+                                        setOnClickListener {
+                                            toast("Switching account...")
+                                            executor.execute {
+                                                val res = safeJson(pyCall("ui_switch_account", aid))
+                                                uiHandler.post {
+                                                    toast(res.optString("msg", "Switched"))
+                                                    refreshUiState()
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                                row.addView(Button(this).apply {
+                                    text = "🗑️"
+                                    setTextColor(Color.WHITE)
+                                    textSize = 12f
+                                    background = pillBg("#475569")
+                                    setPadding(16, 8, 16, 8)
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT
+                                    ).apply { setMargins(8, 0, 0, 0) }
+                                    setOnClickListener {
+                                        executor.execute {
+                                            val res = safeJson(pyCall("ui_remove_account", aid))
+                                            uiHandler.post {
+                                                toast(res.optString("msg", "Removed"))
+                                                refreshUiState()
+                                            }
+                                        }
+                                    }
+                                })
+                                accountsContainer.addView(row)
+                            }
+                        }
+                    }
+
+                    // Render Active Monitors
                     val mons = obj.optJSONArray("monitors")
-                    val sig = mons?.toString() ?: ""
-                    if (sig != lastStateHash) {
-                        lastStateHash = sig
+                    val mSig = mons?.toString() ?: ""
+                    if (mSig != lastMonitorsSig) {
+                        lastMonitorsSig = mSig
                         monitorsContainer.removeAllViews()
                         if (mons == null || mons.length() == 0) {
                             monitorsContainer.addView(TextView(this).apply {
@@ -1300,13 +1748,13 @@ class MainActivity : Activity() {
                                 val paused = m.getBoolean("paused")
                                 val row = LinearLayout(this).apply {
                                     orientation = LinearLayout.VERTICAL
-                                    background = cardBg("#0F172A")
-                                    setPadding(24, 20, 24, 20)
+                                    background = cardBg("#0B1220", "#26354D")
+                                    setPadding(22, 18, 22, 18)
                                     val lp = LinearLayout.LayoutParams(
                                         LinearLayout.LayoutParams.MATCH_PARENT,
                                         LinearLayout.LayoutParams.WRAP_CONTENT
                                     )
-                                    lp.setMargins(0, 8, 0, 8)
+                                    lp.setMargins(0, 6, 0, 8)
                                     layoutParams = lp
                                 }
                                 row.addView(TextView(this).apply {
