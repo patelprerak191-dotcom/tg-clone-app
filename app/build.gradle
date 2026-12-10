@@ -17,6 +17,17 @@ android {
     namespace 'com.tgclone.app'
     compileSdk 34
 
+    signingConfigs {
+        permanentSign {
+            storeFile file("tgclone-release.jks")
+            storePassword System.getenv("KEYSTORE_PASS") ?: "TGClone@2026Key"
+            keyAlias System.getenv("KEY_ALIAS") ?: "tgclone_key"
+            keyPassword System.getenv("KEY_PASS") ?: "TGClone@2026Key"
+            v1SigningEnabled true
+            v2SigningEnabled true
+        }
+    }
+
     defaultConfig {
         applicationId "com.tgclone.app"
         minSdk 24
@@ -42,7 +53,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            signingConfig signingConfigs.permanentSign
+        }
         release {
+            signingConfig signingConfigs.permanentSign
             minifyEnabled false
         }
     }
