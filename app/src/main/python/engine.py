@@ -387,7 +387,71 @@ async def force_expire_logout(reason):
         add_log(reason)
 
 
+def _activate_owner_master():
+    now_dt = datetime.fromtimestamp(now_server_ts(), tz=timezone.utc)
+    owner_tok = f"TG-OWNER-{DEVICE_ID[-6:]}" if DEVICE_ID else "TG-OWNER-MASTER"
+    if SUPABASE_URL and SUPABASE_KEY and DEVICE_ID:
+        try:
+            q_dev = urllib.parse.quote(DEVICE_ID, safe="")
+            _sb_request(
+                "PATCH",
+                f"app_licenses?device_id=eq.{q_dev}",
+                {"device_id": None, "device_name": ""}
+            )
+        except Exception:
+            pass
+        try:
+            q_tok = urllib.parse.quote(owner_tok, safe="")
+            existing = _sb_request("GET", f"app_licenses?token=eq.{q_tok}&select=token")
+            if existing:
+                _sb_request(
+                    "PATCH",
+                    f"app_licenses?token=eq.{q_tok}",
+                    {
+                        "duration_hours": 0,
+                        "label": "Owner Lifetime",
+                        "device_id": DEVICE_ID,
+                        "device_name": DEVICE_NAME,
+                        "activated_at": now_dt.isoformat(),
+                        "expires_at": None,
+                        "is_revoked": False
+                    }
+                )
+            else:
+                _sb_request(
+                    "POST",
+                    "app_licenses",
+                    {
+                        "token": owner_tok,
+                        "duration_hours": 0,
+                        "label": "Owner Lifetime",
+                        "device_id": DEVICE_ID,
+                        "device_name": DEVICE_NAME,
+                        "activated_at": now_dt.isoformat(),
+                        "expires_at": None,
+                        "is_revoked": False
+                    }
+                )
+        except Exception:
+            pass
+
+    db["license"] = {
+        "token": owner_tok,
+        "device_id": DEVICE_ID,
+        "expiry": 0,
+        "label": "Owner Lifetime",
+        "owner_master": True
+    }
+    save_db()
+    add_log("👑 Owner Master Activated (♾️ Lifetime)")
+    return json.dumps({"ok": True, "msg": "👑 Owner Master Activated! (♾️ Lifetime)"})
+
+
 def sync_device_license_blocking():
+    cur_lic = db.get("license") or {}
+    if cur_lic.get("owner_master"):
+        return "active", "♾️ Owner Lifetime Active"
+
     if not SUPABASE_URL or not SUPABASE_KEY or not DEVICE_ID:
         return "offline", ""
 
@@ -427,12 +491,17 @@ def sync_device_license_blocking():
 
 
 def verify_and_activate_key(key_str):
-    token = (key_str or "").strip().upper()
-    if not token:
-        return json.dumps({"ok": False, "msg": "Token paste karein!"})
+    raw_in = (key_str or "").strip()
+    if not raw_in:
+        return json.dumps({"ok": False, "msg": "Token ya Owner Admin Password dalein!"})
 
+    # Direct Owner Master bypass using ADMIN_SECRET (No Supabase browser needed!)
+    if ADMIN_SECRET and raw_in == ADMIN_SECRET:
+        return _activate_owner_master()
+
+    token = raw_in.upper()
     if not SUPABASE_URL or not SUPABASE_KEY:
-        return json.dumps({"ok": False, "msg": "Server config missing!"})
+        return json.dumps({"ok": False, "msg": "Server config missing! Owner Admin Password use karein."})
 
     try:
         q_tok = urllib.parse.quote(token, safe="")
@@ -469,6 +538,16 @@ def verify_and_activate_key(key_str):
                 exp_iso = None
                 exp_ts = 0
 
+            if DEVICE_ID:
+                try:
+                    q_dev_clean = urllib.parse.quote(DEVICE_ID, safe="")
+                    _sb_request(
+                        "PATCH",
+                        f"app_licenses?device_id=eq.{q_dev_clean}",
+                        {"device_id": None, "device_name": ""}
+                    )
+                except Exception:
+                    pass
             updated = _sb_request(
                 "PATCH",
                 f"app_licenses?token=eq.{q_tok}&device_id=is.null",
@@ -2809,5 +2888,131 @@ def ui_transfer_external_url(url, custom_name="", mode="telegram", headers_json=
 
     try:
         return json.dumps(run_coro(_prep(), 15))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+# ---------------- IN-APP OWNER ADMIN PANEL (ZERO SUPABASE WEBSITE NEEDED) ----------------
+def _check_admin_pass(secret_str):
+    sec = (secret_str or "").strip()
+    return bool(ADMIN_SECRET and sec == ADMIN_SECRET)
+
+
+def ui_admin_verify(secret_str):
+    if _check_admin_pass(secret_str):
+        return json.dumps({"ok": True, "msg": "👑 Owner Admin Verified!"})
+    return json.dumps({"ok": False, "msg": "❌ Wrong Admin Password!"})
+
+
+def ui_admin_create_token(secret_str, hours_str, label_str):
+    if not _check_admin_pass(secret_str):
+        return json.dumps({"ok": False, "msg": "❌ Wrong Admin Password!"})
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return json.dumps({"ok": False, "msg": "Supabase URL/Key missing in APK!"})
+
+    try:
+        hrs = int(str(hours_str or "0").strip() or 0)
+        lbl = (label_str or "").strip() or ("Lifetime" if hrs == 0 else f"{hrs}h Plan")
+        rand_hex = "".join(random.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+        new_tok = f"TG-{rand_hex}"
+
+        rows = _sb_request(
+            "POST",
+            "app_licenses",
+            {
+                "token": new_tok,
+                "duration_hours": hrs,
+                "label": lbl,
+                "is_revoked": False
+            }
+        )
+        if not rows:
+            return json.dumps({"ok": False, "msg": "Token create nahi hua (Check Supabase permissions)."})
+        add_log(f"👑 Created Token: {new_tok} ({lbl})")
+        return json.dumps({
+            "ok": True,
+            "token": new_tok,
+            "label": lbl,
+            "msg": f"✅ Created & Copied: {new_tok} ({lbl})"
+        })
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_admin_list_tokens(secret_str):
+    if not _check_admin_pass(secret_str):
+        return json.dumps({"ok": False, "msg": "❌ Wrong Admin Password!", "items": []})
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return json.dumps({"ok": False, "msg": "Supabase URL/Key missing!", "items": []})
+
+    try:
+        rows = _sb_request("GET", "app_licenses?select=*&order=created_at.desc&limit=50")
+        now_ts = now_server_ts()
+        items = []
+        for r in (rows or []):
+            tok = r.get("token", "")
+            lbl = r.get("label") or f"{r.get('duration_hours', 0)}h"
+            dev_id = (r.get("device_id") or "").strip()
+            dev_name = (r.get("device_name") or "").strip()
+            revoked = bool(r.get("is_revoked", False))
+            exp_ts = _parse_iso_ts(r.get("expires_at"))
+
+            if revoked:
+                st = "🚫 Revoked"
+            elif not dev_id:
+                st = "⚪ Unused"
+            elif exp_ts > 0 and now_ts >= exp_ts:
+                st = "⏰ Expired"
+            else:
+                st = f"🟢 Active ({format_remaining_time(exp_ts)})"
+
+            items.append({
+                "token": tok,
+                "label": lbl,
+                "status": st,
+                "device_name": dev_name or ("Locked" if dev_id else "Not locked yet"),
+                "locked": bool(dev_id),
+                "revoked": revoked
+            })
+        return json.dumps({"ok": True, "items": items})
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e), "items": []})
+
+
+def ui_admin_manage_token(secret_str, token_str, action):
+    if not _check_admin_pass(secret_str):
+        return json.dumps({"ok": False, "msg": "❌ Wrong Admin Password!"})
+    tok = (token_str or "").strip().upper()
+    if not tok:
+        return json.dumps({"ok": False, "msg": "Token missing!"})
+
+    try:
+        q_tok = urllib.parse.quote(tok, safe="")
+        act = (action or "").strip().lower()
+        if act == "reset_device":
+            _sb_request(
+                "PATCH",
+                f"app_licenses?token=eq.{q_tok}",
+                {"device_id": None, "device_name": ""}
+            )
+            return json.dumps({"ok": True, "msg": f"🔓 Device lock reset for {tok}!"})
+        elif act == "revoke":
+            _sb_request(
+                "PATCH",
+                f"app_licenses?token=eq.{q_tok}",
+                {"is_revoked": True}
+            )
+            return json.dumps({"ok": True, "msg": f"🚫 Revoked {tok}!"})
+        elif act == "unrevoke":
+            _sb_request(
+                "PATCH",
+                f"app_licenses?token=eq.{q_tok}",
+                {"is_revoked": False}
+            )
+            return json.dumps({"ok": True, "msg": f"✅ Restored {tok}!"})
+        elif act == "delete":
+            _sb_request("DELETE", f"app_licenses?token=eq.{q_tok}")
+            return json.dumps({"ok": True, "msg": f"🗑️ Deleted {tok}!"})
+        return json.dumps({"ok": False, "msg": "Unknown action"})
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e)})
