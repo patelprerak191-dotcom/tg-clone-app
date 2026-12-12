@@ -113,6 +113,7 @@ class MainActivity : Activity() {
         private const val UPDATE_CHANNEL_ID = "tgclone_updates"
         private const val UPDATE_NOTIF_ID = 9001
         private const val REQ_UNKNOWN_SOURCES = 202
+        private const val REQ_OVERLAY_PERMISSION = 203
     }
 
     private val pollRunnable = object : Runnable {
@@ -191,6 +192,51 @@ class MainActivity : Activity() {
         if (intent?.getBooleanExtra("open_update_dialog", false) == true && latestRemoteCode > BuildConfig.VERSION_CODE) {
             showUpdatePopupDialog()
         }
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
+                getSharedPreferences(FloatingPopupService.PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(FloatingPopupService.KEY_SHARED_TEXT, sharedText)
+                    .apply()
+                launchFloatingPopup(sharedText)
+            }
+        }
+    }
+
+    private fun launchFloatingPopup(sharedText: String? = null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("🪟 Display Over Other Apps Permission")
+                .setMessage("Floating Video Catcher popup ko Telegram aur doosre course apps ke upar chalane ke liye 'Allow display over other apps' ko ON karein.")
+                .setPositiveButton("Allow Now") { _, _ ->
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivityForResult(intent, REQ_OVERLAY_PERMISSION)
+                    } catch (_: Exception) {
+                        toast("Settings me Overlay permission allow karein")
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        try {
+            val svc = Intent(this, FloatingPopupService::class.java).apply {
+                if (!sharedText.isNullOrBlank()) putExtra("shared_url", sharedText)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc)
+            } else {
+                startService(svc)
+            }
+            toast("🪟 Floating Popup ON! Ab Telegram ya koi bhi app khol sakte hain.")
+        } catch (e: Exception) {
+            toast("Popup error: ${e.message}")
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -203,6 +249,12 @@ class MainActivity : Activity() {
                 } else {
                     toast("⚠️ Install permission allow karein tabhi update hoga!")
                 }
+            }
+        } else if (requestCode == REQ_OVERLAY_PERMISSION) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                launchFloatingPopup()
+            } else {
+                toast("⚠️ Overlay permission allow karein tabhi floating popup dikhega!")
             }
         }
     }
@@ -846,10 +898,10 @@ class MainActivity : Activity() {
             setPadding(0, 4, 0, 12)
         })
 
-        val keyInput = makeInput("Enter Token from Admin (e.g. TG-XXXX-XXXX)")
+        val keyInput = makeInput("Enter Token OR Owner Admin Password")
         activationCard.addView(keyInput)
 
-        activationCard.addView(makeBtn("✅ Verify & Lock Token to This Phone", "#10B981") {
+        activationCard.addView(makeBtn("✅ Verify & Unlock App", "#10B981") {
             toast("Verifying token with server...")
             val k = keyInput.text.toString()
             executor.execute {
@@ -891,6 +943,10 @@ class MainActivity : Activity() {
                 }
             }
         })
+
+        activationCard.addView(makeBtn("👑 Owner Admin Panel (Generate / Manage Tokens)", "#7C3AED") {
+            openOwnerAdminDialog()
+        })
         root.addView(activationCard)
 
         // ============================================================
@@ -924,6 +980,25 @@ class MainActivity : Activity() {
 
         // -------------------- TAB 0: CLONE & LIVE --------------------
         tabPageClone = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val popupCard = makeCard("#132238", "#0284C7")
+        popupCard.addView(makeTitle("🪟 Universal Floating Video Catcher Popup"))
+        popupCard.addView(TextView(this).apply {
+            text = "Telegram ya kisi bhi web course app ke upar floating popup chalayein — video detect karke custom naam dein aur direct RAM se TG group me transfer ya phone me save karein:"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            setPadding(0, 0, 0, 8)
+        })
+        val popRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        popRow.addView(makeSmallBtn("🪟 Open Floating Popup", "#0284C7", 1.4f, 8) {
+            launchFloatingPopup()
+        })
+        popRow.addView(makeSmallBtn("✖️ Off", "#475569", 0.7f, 0) {
+            stopService(Intent(this, FloatingPopupService::class.java))
+            toast("Floating Popup closed")
+        })
+        popupCard.addView(popRow)
+        tabPageClone.addView(popupCard)
 
         val destCard = makeCard()
         destCard.addView(makeTitle("📂 Target Upload Group / Channel"))
@@ -1334,6 +1409,20 @@ class MainActivity : Activity() {
         })
         backupCard.addView(bkpRow)
         tabPageAccounts.addView(backupCard)
+
+        val adminOwnerCard = makeCard("#1E1B4B", "#7C3AED")
+        adminOwnerCard.addView(makeTitle("👑 Owner Token & User Manager"))
+        adminOwnerCard.addView(TextView(this).apply {
+            text = "Supabase website khole bina yahin se naye users ke liye 1-Day, 7-Day, 30-Day ya Lifetime tokens banayein, device lock reset karein ya block karein:"
+            setTextColor(Color.parseColor("#DDD6FE"))
+            textSize = 12f
+            setPadding(0, 0, 0, 10)
+        })
+        adminOwnerCard.addView(makeBtn("👑 Open Owner Admin Panel", "#7C3AED") {
+            openOwnerAdminDialog()
+        })
+        tabPageAccounts.addView(adminOwnerCard)
+
         mainAppShell.addView(tabPageAccounts)
 
         // -------------------- TAB 3: 24/7 MONITORS & LOGS --------------------
@@ -1485,6 +1574,201 @@ class MainActivity : Activity() {
         container.addView(verifyOtpBtn)
         container.addView(twoFaInput)
         container.addView(verify2faBtn)
+    }
+
+    private var cachedAdminSecret = ""
+
+    private fun openOwnerAdminDialog() {
+        if (cachedAdminSecret.isNotBlank()) {
+            showAdminManagerSheet(cachedAdminSecret)
+            return
+        }
+        val passInput = makeInput("Enter Owner ADMIN_SECRET Password", isPassword = true)
+        AlertDialog.Builder(this)
+            .setTitle("👑 Owner Admin Verification")
+            .setMessage("Apna ADMIN_SECRET password dalein (Default: admin1234):")
+            .setView(passInput)
+            .setPositiveButton("Unlock Panel") { _, _ ->
+                val sec = passInput.text.toString().trim()
+                executor.execute {
+                    val res = safeJson(pyCall("ui_admin_verify", sec))
+                    uiHandler.post {
+                        if (res.optBoolean("ok")) {
+                            cachedAdminSecret = sec
+                            showAdminManagerSheet(sec)
+                        } else {
+                            toast(res.optString("msg", "❌ Wrong Admin Password!"))
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAdminManagerSheet(secret: String) {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 28, 36, 28)
+        }
+
+        box.addView(TextView(this).apply {
+            text = "⚡ 1-Tap Generate New Token (Auto-Copies):"
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, 8)
+        })
+
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 10, 0, 0)
+        }
+
+        fun reloadTokenList() {
+            listBox.removeAllViews()
+            listBox.addView(TextView(this).apply {
+                text = "⏳ Loading tokens from cloud..."
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 12f
+            })
+            executor.execute {
+                val res = safeJson(pyCall("ui_admin_list_tokens", secret))
+                uiHandler.post {
+                    listBox.removeAllViews()
+                    if (!res.optBoolean("ok")) {
+                        listBox.addView(TextView(this).apply {
+                            text = res.optString("msg", "Failed to load tokens")
+                            setTextColor(Color.parseColor("#FCA5A5"))
+                            textSize = 12f
+                        })
+                        return@post
+                    }
+                    val arr = res.optJSONArray("items") ?: JSONArray()
+                    if (arr.length() == 0) {
+                        listBox.addView(TextView(this).apply {
+                            text = "No tokens yet. Tap any button above to generate!"
+                            setTextColor(Color.parseColor("#94A3B8"))
+                            textSize = 12f
+                        })
+                        return@post
+                    }
+                    for (i in 0 until arr.length()) {
+                        val it = arr.getJSONObject(i)
+                        val tok = it.getString("token")
+                        val lbl = it.optString("label", "")
+                        val st = it.optString("status", "")
+                        val dev = it.optString("device_name", "")
+                        val isRev = it.optBoolean("revoked", false)
+
+                        val row = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = cardBg("#0B1220", "#334155")
+                            setPadding(20, 14, 20, 14)
+                            val lp = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            lp.setMargins(0, 6, 0, 6)
+                            layoutParams = lp
+                        }
+                        row.addView(TextView(this).apply {
+                            text = "🔑 $tok  [$lbl]
+$st • 📱 $dev"
+                            setTextColor(Color.WHITE)
+                            textSize = 12f
+                        })
+                        val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        actRow.addView(makeSmallBtn("📋 Copy", "#2563EB", 1f, 6) {
+                            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cb.setPrimaryClip(ClipData.newPlainText("TGToken", tok))
+                            toast("Copied: $tok")
+                        })
+                        actRow.addView(makeSmallBtn("🔓 Reset", "#D97706", 1f, 6) {
+                            executor.execute {
+                                val mres = safeJson(pyCall("ui_admin_manage_token", secret, tok, "reset_device"))
+                                uiHandler.post {
+                                    toast(mres.optString("msg", "Reset"))
+                                    reloadTokenList()
+                                }
+                            }
+                        })
+                        actRow.addView(makeSmallBtn(
+                            if (isRev) "✅ Unblock" else "🚫 Block",
+                            if (isRev) "#059669" else "#DC2626",
+                            1f,
+                            6
+                        ) {
+                            val actName = if (isRev) "unrevoke" else "revoke"
+                            executor.execute {
+                                val mres = safeJson(pyCall("ui_admin_manage_token", secret, tok, actName))
+                                uiHandler.post {
+                                    toast(mres.optString("msg", "Done"))
+                                    reloadTokenList()
+                                }
+                            }
+                        })
+                        actRow.addView(makeSmallBtn("🗑️", "#475569", 0.6f, 0) {
+                            executor.execute {
+                                val mres = safeJson(pyCall("ui_admin_manage_token", secret, tok, "delete"))
+                                uiHandler.post {
+                                    toast(mres.optString("msg", "Deleted"))
+                                    reloadTokenList()
+                                }
+                            }
+                        })
+                        row.addView(actRow)
+                        listBox.addView(row)
+                    }
+                }
+            }
+        }
+
+        fun createPlanToken(hours: Int, label: String) {
+            toast("Generating $label token...")
+            executor.execute {
+                val res = safeJson(pyCall("ui_admin_create_token", secret, hours.toString(), label))
+                uiHandler.post {
+                    val msg = res.optString("msg", "Done")
+                    toast(msg)
+                    val newTok = res.optString("token", "")
+                    if (newTok.isNotBlank()) {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("TGToken", newTok))
+                    }
+                    reloadTokenList()
+                }
+            }
+        }
+
+        val genRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        genRow1.addView(makeSmallBtn("+ 1 Day", "#0284C7", 1f, 8) { createPlanToken(24, "1 Day") })
+        genRow1.addView(makeSmallBtn("+ 7 Days", "#2563EB", 1f, 0) { createPlanToken(168, "7 Days") })
+
+        val genRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        genRow2.addView(makeSmallBtn("+ 30 Days", "#059669", 1f, 8) { createPlanToken(720, "30 Days") })
+        genRow2.addView(makeSmallBtn("+ Lifetime", "#7C3AED", 1f, 0) { createPlanToken(0, "Lifetime") })
+
+        box.addView(genRow1)
+        box.addView(genRow2)
+        box.addView(makeDivider())
+        box.addView(TextView(this).apply {
+            text = "📋 All User Tokens & Locked Devices:"
+            setTextColor(Color.parseColor("#A7F3D0"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        box.addView(listBox)
+        scroll.addView(box)
+
+        AlertDialog.Builder(this)
+            .setTitle("👑 Owner Token & User Manager")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .show()
+
+        reloadTokenList()
     }
 
     private fun showRestoreBackupDialog() {
