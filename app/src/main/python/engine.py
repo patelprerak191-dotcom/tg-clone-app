@@ -34,7 +34,85 @@ from telethon.errors import (
     PasswordHashInvalidError,
     FloodWaitError
 )
-from FastTelethon import download_file, upload_file, stream_transfer_file, stream_from_async_chunks, get_flood_wait_seconds
+from FastTelethon import download_file, upload_file, stream_transfer_file, get_flood_wait_seconds
+try:
+    from FastTelethon import stream_from_async_chunks
+except ImportError:
+    async def stream_from_async_chunks(
+        ul_client,
+        chunk_iter,
+        file_size,
+        file_name,
+        progress_callback=None,
+        safe_mode=True,
+    ):
+        import hashlib
+        import inspect
+        from telethon import helpers, utils
+        from telethon.tl.types import InputFile, InputFileBig
+        from FastTelethon import ParallelTransferrer
+
+        max_conn = 3 if safe_mode else 6
+        conn = min(max_conn, ParallelTransferrer._get_connection_count(file_size, max_conn))
+        part_size_kb = int(utils.get_appropriated_part_size(file_size))
+        part_size = part_size_kb * 1024
+
+        file_id = helpers.generate_random_long()
+        uploader = ParallelTransferrer(ul_client)
+        _, part_count, is_big = await uploader.init_upload(
+            file_id, file_size, part_size_kb=part_size_kb, connection_count=conn
+        )
+
+        uploaded_bytes = 0
+        buffer = bytearray()
+        hash_md5 = hashlib.md5()
+
+        try:
+            async for chunk in chunk_iter:
+                if not chunk:
+                    continue
+                if not is_big:
+                    hash_md5.update(chunk)
+                if len(buffer) == 0 and len(chunk) == part_size:
+                    await uploader.upload(chunk)
+                    uploaded_bytes += len(chunk)
+                    if progress_callback:
+                        r = progress_callback(uploaded_bytes, file_size)
+                        if inspect.isawaitable(r):
+                            await r
+                else:
+                    buffer.extend(chunk)
+                    while len(buffer) >= part_size:
+                        piece = bytes(buffer[:part_size])
+                        del buffer[:part_size]
+                        await uploader.upload(piece)
+                        uploaded_bytes += len(piece)
+                        if progress_callback:
+                            r = progress_callback(uploaded_bytes, file_size)
+                            if inspect.isawaitable(r):
+                                await r
+
+            if len(buffer) > 0:
+                rem = bytes(buffer)
+                buffer.clear()
+                await uploader.upload(rem)
+                uploaded_bytes += len(rem)
+                if progress_callback:
+                    r = progress_callback(uploaded_bytes, file_size)
+                    if inspect.isawaitable(r):
+                        await r
+
+            await uploader.finish_upload()
+        except BaseException:
+            try:
+                await uploader._cleanup()
+            except Exception:
+                pass
+            raise
+
+        if is_big:
+            return InputFileBig(file_id, part_count, file_name)
+        return InputFile(file_id, part_count, file_name, hash_md5.hexdigest())
 
 LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(?:(\d+)/)?(\d+)")
 PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(?:(\d+)/)?(\d+)")

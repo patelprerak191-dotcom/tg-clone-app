@@ -332,22 +332,6 @@ class ParallelTransferrer:
 parallel_transfer_locks: DefaultDict[int, asyncio.Lock] = defaultdict(lambda: asyncio.Lock())
 
 
-def stream_file(
-    file: TypeLocation,
-    file_size: Optional[int] = None,
-    file_name: Optional[str] = None,
-    part_size_kb: Optional[float] = None,
-    connection_count: Optional[int] = None,
-) -> BinaryIO:
-    class _Stream(BinaryIO):
-        buffer: BytesIO
-
-        def __init__(self) -> None:
-            self.buffer = BytesIO()
-
-    return _Stream()
-
-
 async def _internal_transfer_to_telegram(
     client: TelegramClient,
     response: BinaryIO,
@@ -450,28 +434,16 @@ async def upload_file(
     return res
 
 
-async def stream_transfer_file(
-    dl_client: TelegramClient,
+async def stream_from_async_chunks(
     ul_client: TelegramClient,
-    document: Document,
+    chunk_iter,
+    file_size: int,
     file_name: str,
     progress_callback: Callable = None,
     safe_mode: bool = True,
 ) -> TypeInputFile:
-    """
-    Zero-Storage Live RAM Pipe:
-    Downloads 512 KB chunks from `dl_client` directly into a bounded 6 MB RAM queue
-    and uploads simultaneously via `ul_client` without writing any file to phone disk.
-    """
-    file_size = int(getattr(document, "size", 0) or 0)
-    if file_size <= 0:
-        raise ValueError("Document has 0 bytes size")
-
-    dc_id, location = utils.get_input_location(document)
     max_conn = 3 if safe_mode else 6
     conn = min(max_conn, ParallelTransferrer._get_connection_count(file_size, max_conn))
-
-    # Align download and upload part size so chunks flow 1:1 through RAM
     part_size_kb = int(utils.get_appropriated_part_size(file_size))
     part_size = part_size_kb * 1024
 
@@ -481,40 +453,16 @@ async def stream_transfer_file(
         file_id, file_size, part_size_kb=part_size_kb, connection_count=conn
     )
 
-    # Max 12 chunks (~6 MB) in RAM at any moment
-    ram_queue: asyncio.Queue = asyncio.Queue(maxsize=12)
-    dl_error: List[BaseException] = []
-    hash_md5 = hashlib.md5()
-
-    async def _producer():
-        downloader = ParallelTransferrer(dl_client, dc_id)
-        try:
-            async for chunk in downloader.download(
-                location, file_size, part_size_kb=part_size_kb, connection_count=conn
-            ):
-                await ram_queue.put(chunk)
-        except BaseException as exc:
-            dl_error.append(exc)
-        finally:
-            try:
-                await downloader._cleanup()
-            except Exception:
-                pass
-            await ram_queue.put(None)
-
-    prod_task = asyncio.create_task(_producer())
     uploaded_bytes = 0
     buffer = bytearray()
+    hash_md5 = hashlib.md5()
 
     try:
-        while True:
-            chunk = await ram_queue.get()
-            if chunk is None:
-                break
-
+        async for chunk in chunk_iter:
+            if not chunk:
+                continue
             if not is_big:
                 hash_md5.update(chunk)
-
             if len(buffer) == 0 and len(chunk) == part_size:
                 await uploader.upload(chunk)
                 uploaded_bytes += len(chunk)
@@ -534,9 +482,6 @@ async def stream_transfer_file(
                         if inspect.isawaitable(r):
                             await r
 
-        if dl_error:
-            raise dl_error[0]
-
         if len(buffer) > 0:
             rem = bytes(buffer)
             buffer.clear()
@@ -549,20 +494,77 @@ async def stream_transfer_file(
 
         await uploader.finish_upload()
     except BaseException:
-        if not prod_task.done():
-            prod_task.cancel()
         try:
             await uploader._cleanup()
         except Exception:
             pass
         raise
-    finally:
-        if not prod_task.done():
-            try:
-                await prod_task
-            except BaseException:
-                pass
 
     if is_big:
         return InputFileBig(file_id, part_count, file_name)
     return InputFile(file_id, part_count, file_name, hash_md5.hexdigest())
+
+
+async def stream_transfer_file(
+    dl_client: TelegramClient,
+    ul_client: TelegramClient,
+    document: Document,
+    file_name: str,
+    progress_callback: Callable = None,
+    safe_mode: bool = True,
+) -> TypeInputFile:
+    file_size = int(getattr(document, "size", 0) or 0)
+    if file_size <= 0:
+        raise ValueError("Document has 0 bytes size")
+
+    dc_id, location = utils.get_input_location(document)
+    max_conn = 3 if safe_mode else 6
+    conn = min(max_conn, ParallelTransferrer._get_connection_count(file_size, max_conn))
+    part_size_kb = int(utils.get_appropriated_part_size(file_size))
+
+    ram_queue: asyncio.Queue = asyncio.Queue(maxsize=12)
+    dl_error: List[BaseException] = []
+
+    async def _producer():
+        downloader = ParallelTransferrer(dl_client, dc_id)
+        try:
+            async for chunk in downloader.download(
+                location, file_size, part_size_kb=part_size_kb, connection_count=conn
+            ):
+                await ram_queue.put(chunk)
+        except BaseException as exc:
+            dl_error.append(exc)
+        finally:
+            try:
+                await downloader._cleanup()
+            except Exception:
+                pass
+            await ram_queue.put(None)
+
+    prod_task = asyncio.create_task(_producer())
+
+    async def _queue_iter():
+        while True:
+            item = await ram_queue.get()
+            if item is None:
+                break
+            yield item
+        if dl_error:
+            raise dl_error[0]
+
+    try:
+        return await stream_from_async_chunks(
+            ul_client,
+            _queue_iter(),
+            file_size,
+            file_name,
+            progress_callback=progress_callback,
+            safe_mode=safe_mode,
+        )
+    finally:
+        if not prod_task.done():
+            prod_task.cancel()
+            try:
+                await prod_task
+            except BaseException:
+                pass
