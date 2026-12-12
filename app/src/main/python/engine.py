@@ -34,7 +34,7 @@ from telethon.errors import (
     PasswordHashInvalidError,
     FloodWaitError
 )
-from FastTelethon import download_file, upload_file, stream_transfer_file, get_flood_wait_seconds
+from FastTelethon import download_file, upload_file, stream_transfer_file, stream_from_async_chunks, get_flood_wait_seconds
 
 LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(?:(\d+)/)?(\d+)")
 PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(?:(\d+)/)?(\d+)")
@@ -207,6 +207,19 @@ def apply_caption_rules(raw_text, is_media=True):
     if len(txt) > max_len:
         txt = txt[:max_len - 3] + "..."
     return txt
+
+
+def sanitize_filename(custom_name, fallback_name, default_ext=".mp4"):
+    raw = (custom_name or "").strip()
+    if not raw:
+        return fallback_name
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", raw).strip(" .")
+    if not cleaned:
+        return fallback_name
+    base, ext = os.path.splitext(cleaned)
+    if ext.lower() in (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".pdf", ".zip", ".jpg", ".png", ".mp3", ".m4a"):
+        return cleaned
+    return f"{cleaned}{default_ext}"
 
 
 # ---------------- MEDIA FILTERS & DUPLICATE SKIPPER ----------------
@@ -867,7 +880,7 @@ async def delete_temp_status(uploader, dest_id, status_msg):
 
 
 # ---------------- ZERO-STORAGE LIVE RAM PIPE + CLOUD COPY ----------------
-async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_bot, label, temp_prefix="vid", check_duplicate=True):
+async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_bot, label, temp_prefix="vid", check_duplicate=True, custom_name=""):
     fresh = await user_client.get_messages(source_id, ids=msg_id)
     if not fresh or fresh.action:
         return "empty"
@@ -884,7 +897,7 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
 
     if is_media and (fresh.document or fresh.photo):
         # 1. Fast Path: 0-Data Cloud Copy when Direct Mode & group allows forwarding
-        if not is_bot_up and not getattr(fresh, "noforwards", False):
+        if not is_bot_up and not (custom_name or "").strip() and not getattr(fresh, "noforwards", False):
             try:
                 await user_client.send_file(
                     dest_id,
@@ -926,9 +939,10 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
 
             if is_video and orig_ext != ".mp4":
                 base_no_ext = os.path.splitext(orig_name)[0]
-                upload_name = f"{base_no_ext}.mp4"
+                default_up_name = f"{base_no_ext}.mp4"
             else:
-                upload_name = orig_name
+                default_up_name = orig_name
+            upload_name = sanitize_filename(custom_name, default_up_name, ".mp4" if is_video else orig_ext)
 
             send_kwargs = {
                 "caption": clean_caption,
@@ -1287,7 +1301,7 @@ async def run_clone_task():
         current_task = None
 
 
-async def run_single_download(chat_id, msg_id):
+async def run_single_download(chat_id, msg_id, custom_name=""):
     global current_task, last_finish_time
     pause_event.set()
     try:
@@ -1312,7 +1326,9 @@ async def run_single_download(chat_id, msg_id):
             ext = (getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")).lower()
             if msg.video or ext in (".mkv", ".mov", ".webm", ".avi"):
                 ext = ".mp4"
-            out_path = os.path.join(DOWNLOAD_DIR, f"TG_{msg_id}_{int(time.time())}{ext}")
+            default_fname = f"TG_{msg_id}_{int(time.time())}{ext}"
+            final_fname = sanitize_filename(custom_name, default_fname, ext)
+            out_path = os.path.join(DOWNLOAD_DIR, final_fname)
             dl_cb = make_progress_cb("⬇️ Phone Save")
             if msg.document:
                 with open(out_path, "wb") as out:
@@ -1336,7 +1352,7 @@ async def run_single_download(chat_id, msg_id):
         current_task = None
 
 
-async def run_single_to_group(src_id, msg_id):
+async def run_single_to_group(src_id, msg_id, custom_name=""):
     global current_task, last_finish_time
     pause_event.set()
     try:
@@ -1360,7 +1376,7 @@ async def run_single_to_group(src_id, msg_id):
             await asyncio.sleep(w)
 
         kind = await transfer_single_message(
-            src_id, msg_id, dest_id, dest_topic, use_bot, f"Single #{msg_id}", "sng", check_duplicate=False
+            src_id, msg_id, dest_id, dest_topic, use_bot, f"Single #{msg_id}", "sng", check_duplicate=False, custom_name=custom_name
         )
         if kind in ("media", "cloud", "text"):
             add_log(f"✅ Single streamed to {dest['title']} (0 Phone Storage used!)")
@@ -1974,6 +1990,8 @@ def ui_scan_clone(mode, range_mode, link):
 
         ent = await user_client.get_entity(src_id)
         title = getattr(ent, "title", "Backup")
+        db["last_source_chat"] = {"id": src_id, "title": title}
+        save_db()
         kwargs = {"min_id": start_min_id, "reverse": True}
         if mode == "only_topic" and topic_id:
             kwargs["reply_to"] = topic_id
@@ -2309,3 +2327,487 @@ def ui_get_state():
         "monitors": mons,
         "logs": "\n".join(logs[-25:])
     })
+
+
+# ---------------- FLOATING POPUP: NAMED TG TRANSFER & EXTERNAL COURSE STREAMER ----------------
+def ui_single_to_group_named(link, custom_name=""):
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Another task is running!"})
+    if not db.get("dest_chat"):
+        return json.dumps({"ok": False, "msg": "Pehle Target Group select karein!"})
+
+    async def _prep():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!"}
+        chat_id, _, msg_id = await parse_msg_link(link)
+        if not chat_id or not msg_id:
+            return {"ok": False, "msg": "Invalid Telegram link!"}
+        try:
+            ent = await user_client.get_entity(chat_id)
+            db["last_source_chat"] = {"id": chat_id, "title": getattr(ent, "title", str(chat_id))}
+            save_db()
+        except Exception:
+            pass
+        global current_task
+        current_task = asyncio.create_task(run_single_to_group(chat_id, msg_id, custom_name))
+        return {"ok": True, "msg": f"⚡ RAM Streaming -> {db['dest_chat']['title']}!"}
+
+    try:
+        return json.dumps(run_coro(_prep(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_single_download_named(link, custom_name=""):
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Another task is running!"})
+
+    async def _prep():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Login first!"}
+        chat_id, _, msg_id = await parse_msg_link(link)
+        if not chat_id or not msg_id:
+            return {"ok": False, "msg": "Invalid Telegram link!"}
+        global current_task
+        current_task = asyncio.create_task(run_single_download(chat_id, msg_id, custom_name))
+        return {"ok": True, "msg": "⬇️ Saving to Download/TGClone..."}
+
+    try:
+        return json.dumps(run_coro(_prep(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_get_recent_tg_videos(chat_input="", limit=12):
+    async def _fetch():
+        if not await ensure_user_connected():
+            return {"ok": False, "msg": "Telegram login required!", "videos": [], "chat_title": ""}
+
+        raw = (chat_input or "").strip()
+        target_ids = []
+        chosen_title = ""
+
+        if raw:
+            cid, _, _ = await parse_msg_link(raw)
+            if not cid:
+                if re.fullmatch(r"-?\d+", raw):
+                    cid = int(raw)
+                else:
+                    clean = raw.replace("https://t.me/", "").replace("http://t.me/", "").strip("/@")
+                    ent = await user_client.get_entity(clean)
+                    cid = int(f"-100{ent.id}") if (hasattr(ent, "broadcast") or hasattr(ent, "megagroup")) else ent.id
+            ent = await user_client.get_entity(cid)
+            chosen_title = getattr(ent, "title", str(cid))
+            db["last_source_chat"] = {"id": cid, "title": chosen_title}
+            save_db()
+            target_ids.append((cid, chosen_title))
+        elif db.get("last_source_chat"):
+            lsc = db["last_source_chat"]
+            target_ids.append((lsc["id"], lsc.get("title", "Saved Source")))
+            chosen_title = lsc.get("title", "Saved Source")
+        else:
+            async for d in user_client.iter_dialogs(limit=15):
+                if d.is_channel or d.is_group:
+                    target_ids.append((d.id, d.name or str(d.id)))
+                    if len(target_ids) >= 6:
+                        break
+            chosen_title = "Recent Channels & Groups"
+
+        videos = []
+        per_chat = max(4, int(limit) // max(1, len(target_ids)))
+        for cid, ctitle in target_ids:
+            try:
+                async for m in user_client.iter_messages(cid, limit=40):
+                    if m.action:
+                        continue
+                    is_m = bool(m.media and not isinstance(m.media, MessageMediaWebPage))
+                    if not is_m or not (m.video or is_video_message(m)):
+                        continue
+                    sz_mb = round((getattr(getattr(m, "file", None), "size", 0) or 0) / (1024 * 1024), 1)
+                    fname = getattr(getattr(m, "file", None), "name", None) or ""
+                    cap_line = (m.text or "").strip().splitlines()[0][:55] if (m.text or "").strip() else ""
+                    disp_name = fname or cap_line or f"Video_#{m.id}.mp4"
+                    raw_cid = str(cid)
+                    if raw_cid.startswith("-100"):
+                        link_str = f"https://t.me/c/{raw_cid[4:]}/{m.id}"
+                    else:
+                        link_str = f"https://t.me/c/{abs(cid)}/{m.id}"
+                    videos.append({
+                        "chat_id": str(cid),
+                        "chat_title": ctitle,
+                        "msg_id": m.id,
+                        "link": link_str,
+                        "name": disp_name,
+                        "size_mb": sz_mb
+                    })
+                    if len([v for v in videos if v["chat_id"] == str(cid)]) >= per_chat:
+                        break
+            except Exception:
+                continue
+
+        return {"ok": True, "chat_title": chosen_title, "videos": videos[:int(limit)]}
+
+    try:
+        return json.dumps(run_coro(_fetch(), 35))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e), "videos": [], "chat_title": ""})
+
+
+def _build_http_headers(headers_json=""):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36",
+        "Accept": "*/*"
+    }
+    if headers_json:
+        try:
+            extra = json.loads(headers_json)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if k and v:
+                        headers[str(k)] = str(v)
+        except Exception:
+            pass
+    return headers
+
+
+def _http_fetch_bytes(url, headers, timeout=25):
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), resp.headers
+
+
+def is_drm_url(url):
+    low = (url or "").strip().lower()
+    clean = low.split("?", 1)[0]
+    return (
+        clean.endswith(".tsc")
+        or clean.endswith(".mpd")
+        or ".tsc?" in low
+        or "hls-drm" in low
+        or "widevine" in low
+        or "fairplay" in low
+        or "skd://" in low
+    )
+
+
+def _resolve_m3u8_segments(m3u8_url, headers):
+    if is_drm_url(m3u8_url):
+        raise RuntimeError("DRM-protected stream (.tsc / Widevine) cannot be downloaded.")
+
+    raw_bytes, _ = _http_fetch_bytes(m3u8_url, headers, timeout=20)
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    if "#EXTM3U" not in text:
+        raise RuntimeError("Invalid M3U8 playlist")
+
+    low_text = text.lower()
+    if (
+        "sample-aes" in low_text
+        or "com.widevine" in low_text
+        or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in low_text
+        or "skd://" in low_text
+        or ".tsc" in low_text
+    ):
+        raise RuntimeError("DRM-protected stream (.tsc / Widevine / FairPlay) cannot be downloaded.")
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    if any(ln.startswith("#EXT-X-STREAM-INF") for ln in lines):
+        variants = []
+        cur_bw = 0
+        for ln in lines:
+            if ln.startswith("#EXT-X-STREAM-INF"):
+                m = re.search(r"BANDWIDTH=(\d+)", ln)
+                cur_bw = int(m.group(1)) if m else 0
+            elif not ln.startswith("#"):
+                variants.append((cur_bw, urllib.parse.urljoin(m3u8_url, ln)))
+                cur_bw = 0
+        if not variants:
+            raise RuntimeError("No playable streams inside M3U8 master playlist")
+        variants.sort(key=lambda x: x[0], reverse=True)
+        return _resolve_m3u8_segments(variants[0][1], headers)
+
+    segments = []
+    for ln in lines:
+        if ln.startswith("#EXT-X-MAP:"):
+            m = re.search(r'URI="([^"]+)"', ln)
+            if m:
+                segments.append(urllib.parse.urljoin(m3u8_url, m.group(1)))
+        elif not ln.startswith("#"):
+            segments.append(urllib.parse.urljoin(m3u8_url, ln))
+
+    if not segments:
+        raise RuntimeError("No video segments found in M3U8 playlist")
+    return segments
+
+
+async def run_external_url_transfer(url, custom_name, mode, headers_json):
+    global current_task, last_finish_time
+    pause_event.set()
+    temp_hls_path = None
+    status_msg = None
+    uploader = None
+    dest_id = None
+
+    try:
+        clean_url = (url or "").strip()
+        if not clean_url.startswith(("http://", "https://")):
+            add_log("❌ Valid http/https video link dalein!")
+            return
+
+        to_telegram = (mode or "telegram").strip().lower() == "telegram"
+        if to_telegram:
+            if not await ensure_user_connected():
+                add_log("❌ Pehle Telegram login karein!")
+                return
+            dest = db.get("dest_chat")
+            if not dest:
+                add_log("❌ Pehle Target Group select karein!")
+                return
+            dest_id = dest["id"]
+            dest_topic = dest.get("topic_id")
+            use_bot = bool(db.get("bot_pool"))
+            uploader, _ = await pick_next_uploader(dest_id, prefer_bot=use_bot)
+        else:
+            dest_topic = None
+
+        headers = _build_http_headers(headers_json)
+        parsed_path = urllib.parse.urlparse(clean_url).path
+        url_base = os.path.basename(parsed_path) or f"Course_Video_{int(time.time())}.mp4"
+        if "." not in url_base or url_base.lower().endswith(".m3u8"):
+            url_base = os.path.splitext(url_base)[0] + ".mp4"
+        final_name = sanitize_filename(custom_name, url_base, ".mp4")
+
+        is_hls = ".m3u8" in clean_url.lower()
+        if not is_hls:
+            try:
+                head_req = urllib.request.Request(clean_url, headers=headers, method="HEAD")
+                with urllib.request.urlopen(head_req, timeout=12) as hresp:
+                    ctype = (hresp.headers.get("Content-Type") or "").lower()
+                    if "mpegurl" in ctype:
+                        is_hls = True
+            except Exception:
+                pass
+
+        if is_hls:
+            add_log(f"🎬 Detecting HLS Course Stream: {final_name}...")
+            segments = await asyncio.to_thread(_resolve_m3u8_segments, clean_url, headers)
+            tot_segs = len(segments)
+            add_log(f"📦 Found {tot_segs} stream segments. Downloading...")
+
+            if to_telegram:
+                os.makedirs(TEMP_DIR, exist_ok=True)
+                target_file = os.path.join(TEMP_DIR, f"hls_{int(time.time())}.mp4")
+                temp_hls_path = target_file
+            else:
+                os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+                target_file = os.path.join(DOWNLOAD_DIR, final_name)
+
+            dl_bytes = 0
+            start_t = time.time()
+            with open(target_file, "wb") as out_f:
+                for idx, seg_url in enumerate(segments, 1):
+                    if not is_licensed():
+                        raise asyncio.CancelledError("License expired")
+                    if pause_event and not pause_event.is_set():
+                        await pause_event.wait()
+                    seg_data, _ = await asyncio.to_thread(_http_fetch_bytes, seg_url, headers, 25)
+                    out_f.write(seg_data)
+                    dl_bytes += len(seg_data)
+                    pct = int((idx * 100) / tot_segs)
+                    mb = dl_bytes / (1024 * 1024)
+                    spd = mb / max(0.1, time.time() - start_t)
+                    set_progress(pct if not to_telegram else pct // 2, f"⬇️ Stream {idx}/{tot_segs} ({mb:.1f} MB • {spd:.1f} MB/s)")
+                    if idx % 10 == 0 or idx == tot_segs:
+                        add_log(f"⬇️ Stream {idx}/{tot_segs} ({mb:.1f} MB) ⚡ {spd:.1f} MB/s")
+
+            if not to_telegram:
+                set_progress(100, f"✅ Saved: {final_name}")
+                add_log(f"✅ Course Video Saved to Download/TGClone: {final_name}")
+                return
+
+            try:
+                status_msg = await uploader.send_message(
+                    dest_id,
+                    f"📤 Uploading Course Video: **{final_name}**...",
+                    reply_to=dest_topic
+                )
+            except Exception:
+                status_msg = None
+
+            async def _upd_grp(txt):
+                if status_msg:
+                    try:
+                        await uploader.edit_message(dest_id, status_msg.id, txt)
+                    except Exception:
+                        pass
+
+            ul_cb = make_progress_cb(f"⬆️ {final_name}", _upd_grp)
+            with open(target_file, "rb") as rf:
+                up = await upload_file(
+                    uploader, rf, name=final_name,
+                    progress_callback=ul_cb,
+                    safe_mode=is_safe_mode()
+                )
+            cap = apply_caption_rules(os.path.splitext(final_name)[0], is_media=True)
+            await uploader.send_file(
+                dest_id,
+                up,
+                caption=cap,
+                reply_to=dest_topic,
+                supports_streaming=True,
+                attributes=[
+                    DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True),
+                    DocumentAttributeFilename(file_name=final_name)
+                ]
+            )
+            set_progress(100, f"✅ Uploaded: {final_name}")
+            add_log(f"✅ Course Video Transferred -> {db['dest_chat']['title']}: {final_name}")
+
+        else:
+            req = urllib.request.Request(clean_url, headers=headers)
+            resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=25)
+            total_size = int(resp.headers.get("Content-Length") or 0)
+
+            if not to_telegram:
+                os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+                out_path = os.path.join(DOWNLOAD_DIR, final_name)
+                dl_bytes = 0
+                start_t = time.time()
+                with open(out_path, "wb") as out_f:
+                    while True:
+                        if pause_event and not pause_event.is_set():
+                            await pause_event.wait()
+                        chunk = await asyncio.to_thread(resp.read, 256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        dl_bytes += len(chunk)
+                        mb = dl_bytes / (1024 * 1024)
+                        spd = mb / max(0.1, time.time() - start_t)
+                        pct = int((dl_bytes * 100) / total_size) if total_size > 0 else 50
+                        set_progress(pct, f"⬇️ Saving {final_name} ({mb:.1f} MB • {spd:.1f} MB/s)")
+                resp.close()
+                set_progress(100, f"✅ Saved: {final_name}")
+                add_log(f"✅ Saved to Download/TGClone: {final_name}")
+                return
+
+            if total_size > 0:
+                try:
+                    status_msg = await uploader.send_message(
+                        dest_id,
+                        f"⚡ RAM Streaming **{final_name}**...",
+                        reply_to=dest_topic
+                    )
+                except Exception:
+                    status_msg = None
+
+                async def _upd_grp(txt):
+                    if status_msg:
+                        try:
+                            await uploader.edit_message(dest_id, status_msg.id, txt)
+                        except Exception:
+                            pass
+
+                async def _http_async_chunks():
+                    try:
+                        while True:
+                            if not is_licensed():
+                                raise asyncio.CancelledError("License expired")
+                            if pause_event and not pause_event.is_set():
+                                await pause_event.wait()
+                            chunk = await asyncio.to_thread(resp.read, 512 * 1024)
+                            if not chunk:
+                                break
+                            yield chunk
+                    finally:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+
+                ul_cb = make_progress_cb(f"⚡ {final_name}", _upd_grp)
+                up = await stream_from_async_chunks(
+                    uploader,
+                    _http_async_chunks(),
+                    total_size,
+                    final_name,
+                    progress_callback=ul_cb,
+                    safe_mode=is_safe_mode()
+                )
+                cap = apply_caption_rules(os.path.splitext(final_name)[0], is_media=True)
+                await uploader.send_file(
+                    dest_id,
+                    up,
+                    caption=cap,
+                    reply_to=dest_topic,
+                    supports_streaming=True,
+                    attributes=[
+                        DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True),
+                        DocumentAttributeFilename(file_name=final_name)
+                    ]
+                )
+                set_progress(100, f"✅ RAM Streamed: {final_name}")
+                add_log(f"✅ RAM Streamed (0 Storage) -> {db['dest_chat']['title']}: {final_name}")
+            else:
+                os.makedirs(TEMP_DIR, exist_ok=True)
+                temp_hls_path = os.path.join(TEMP_DIR, f"ext_{int(time.time())}.mp4")
+                with open(temp_hls_path, "wb") as out_f:
+                    while True:
+                        chunk = await asyncio.to_thread(resp.read, 256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                resp.close()
+                ul_cb = make_progress_cb(f"⬆️ {final_name}")
+                with open(temp_hls_path, "rb") as rf:
+                    up = await upload_file(uploader, rf, name=final_name, progress_callback=ul_cb, safe_mode=is_safe_mode())
+                cap = apply_caption_rules(os.path.splitext(final_name)[0], is_media=True)
+                await uploader.send_file(
+                    dest_id,
+                    up,
+                    caption=cap,
+                    reply_to=dest_topic,
+                    supports_streaming=True,
+                    attributes=[
+                        DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True),
+                        DocumentAttributeFilename(file_name=final_name)
+                    ]
+                )
+                set_progress(100, f"✅ Uploaded: {final_name}")
+                add_log(f"✅ Uploaded -> {db['dest_chat']['title']}: {final_name}")
+
+    except asyncio.CancelledError:
+        add_log("🛑 External video transfer cancelled.")
+    except Exception as e:
+        add_log(f"❌ Course/URL Video Error: {e}")
+    finally:
+        if temp_hls_path and os.path.exists(temp_hls_path):
+            try:
+                os.remove(temp_hls_path)
+            except Exception:
+                pass
+        if uploader and dest_id and status_msg:
+            await delete_temp_status(uploader, dest_id, status_msg)
+        last_finish_time = time.time()
+        current_task = None
+
+
+def ui_transfer_external_url(url, custom_name="", mode="telegram", headers_json=""):
+    if is_drm_url(url):
+        return json.dumps({"ok": False, "msg": "🔒 DRM Protected Stream (.tsc/DRM) download nahi ho sakta."})
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Another task is running!"})
+    if (mode or "telegram").strip().lower() == "telegram" and not db.get("dest_chat"):
+        return json.dumps({"ok": False, "msg": "Pehle Target Group select karein!"})
+
+    async def _prep():
+        global current_task
+        current_task = asyncio.create_task(
+            run_external_url_transfer(url, custom_name, mode, headers_json)
+        )
+        return {"ok": True, "msg": "🚀 Video transfer started!"}
+
+    try:
+        return json.dumps(run_coro(_prep(), 15))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
