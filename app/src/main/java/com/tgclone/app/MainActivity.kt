@@ -1459,19 +1459,21 @@ class MainActivity : Activity() {
     private fun buildOtpLoginForm(container: LinearLayout, heading: String) {
         container.addView(makeTitle(heading))
 
-        val hasBuiltInApi = BuildConfig.TG_API_ID.trim().let { it.isNotEmpty() && it != "0" } &&
-                            BuildConfig.TG_API_HASH.trim().isNotEmpty()
+        var useCustomApiMode = false
+
+        val modeHintText = TextView(this).apply {
+            text = "✅ Direct Mode: Sirf apna Phone Number dalein aur OTP se login karein (API ID/Hash ki zaroorat nahi)."
+            setTextColor(Color.parseColor("#A7F3D0"))
+            textSize = 12f
+            setPadding(0, 2, 0, 10)
+        }
 
         val apiBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = if (hasBuiltInApi) View.GONE else View.VISIBLE
+            visibility = View.GONE
         }
         apiBox.addView(TextView(this).apply {
-            text = if (hasBuiltInApi) {
-                "⚙️ Optional: Custom my.telegram.org API ID / Hash:"
-            } else {
-                "⚠️ APK me API ID / Hash empty hai! my.telegram.org se lekar dalein:"
-            }
+            text = "🔑 Custom my.telegram.org API ID & Hash (Optional):"
             setTextColor(Color.parseColor("#FDE68A"))
             textSize = 12f
             setPadding(0, 4, 0, 6)
@@ -1483,23 +1485,54 @@ class MainActivity : Activity() {
         apiBox.addView(apiIdInput)
         apiBox.addView(apiHashInput)
 
-        val toggleApiBtn = Button(this).apply {
-            text = if (hasBuiltInApi) "⚙️ Custom API ID / Hash (Optional)" else "🔑 API ID & Hash Required"
-            setTextColor(Color.parseColor("#93C5FD"))
-            textSize = 12f
-            isAllCaps = false
-            background = cardBg("#0B1220", "#334155")
-            setPadding(20, 12, 20, 12)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 4, 0, 10) }
-            setOnClickListener {
-                apiBox.visibility = if (apiBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        lateinit var btnDirectMode: Button
+        lateinit var btnCustomApiMode: Button
+
+        fun updateLoginModeUi() {
+            btnDirectMode.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (!useCustomApiMode) "#059669" else "#0B1220"))
+                cornerRadius = 18f
+                if (useCustomApiMode) setStroke(2, Color.parseColor("#334155"))
             }
+            btnCustomApiMode.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (useCustomApiMode) "#2563EB" else "#0B1220"))
+                cornerRadius = 18f
+                if (!useCustomApiMode) setStroke(2, Color.parseColor("#334155"))
+            }
+            apiBox.visibility = if (useCustomApiMode) View.VISIBLE else View.GONE
+            modeHintText.text = if (!useCustomApiMode) {
+                "✅ Direct Mode: Sirf Phone Number (+91...) dalein aur OTP se login karein."
+            } else {
+                "🔑 Custom API Mode: Apni personal API ID aur Hash ke sath login karein."
+            }
+            modeHintText.setTextColor(Color.parseColor(if (!useCustomApiMode) "#A7F3D0" else "#FDE68A"))
         }
 
-        val phoneInput = makeInput("+919876543210")
+        val modeSwitchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 4, 0, 8)
+        }
+        btnDirectMode = makeSmallBtn("📱 Direct Number + OTP", "#059669", 1f, 8) {
+            useCustomApiMode = false
+            apiIdInput.setText("")
+            apiHashInput.setText("")
+            updateLoginModeUi()
+            executor.execute { pyCall("ui_clear_custom_api") }
+        }
+        btnCustomApiMode = makeSmallBtn("🔑 Custom API + Hash", "#0B1220", 1f, 0) {
+            useCustomApiMode = true
+            updateLoginModeUi()
+        }
+        modeSwitchRow.addView(btnDirectMode)
+        modeSwitchRow.addView(btnCustomApiMode)
+
+        val toggleApiBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(modeSwitchRow)
+            addView(modeHintText)
+        }
+
+        val phoneInput = makeInput("Phone Number: +919876543210")
         val otpInput = makeInput("Enter OTP (e.g. 12345)").apply { visibility = View.GONE }
         val twoFaInput = makeInput("Enter 2FA Password", true).apply { visibility = View.GONE }
 
@@ -1509,14 +1542,15 @@ class MainActivity : Activity() {
         val sendOtpBtn = makeBtn("📩 Send OTP", "#2563EB") {
             toast("Sending OTP...")
             val ph = phoneInput.text.toString()
-            val cid = apiIdInput.text.toString()
-            val chash = apiHashInput.text.toString()
+            val cid = if (useCustomApiMode) apiIdInput.text.toString() else "__DIRECT__"
+            val chash = if (useCustomApiMode) apiHashInput.text.toString() else ""
             executor.execute {
                 val res = safeJson(pyCall("ui_send_code", ph, cid, chash))
                 uiHandler.post {
                     toast(res.optString("msg", "Done"))
                     if (res.optBoolean("need_api")) {
-                        apiBox.visibility = View.VISIBLE
+                        useCustomApiMode = true
+                        updateLoginModeUi()
                     }
                     if (res.optBoolean("ok")) {
                         otpInput.visibility = View.VISIBLE
