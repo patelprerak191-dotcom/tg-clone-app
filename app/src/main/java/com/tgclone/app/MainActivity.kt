@@ -1367,10 +1367,10 @@ class MainActivity : Activity() {
         }
 
         val accListCard = makeCard()
-        accListCard.addView(makeTitle("👥 Multi-Account Switcher (1-Tap Switch)"))
+        accListCard.addView(makeTitle("🔗 Cross-Account Linker & Multi-Account"))
         accListCard.addView(TextView(this).apply {
-            text = "Spare Telegram accounts save rakhein aur FloodWait aane par 1 tap me switch karein:"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "1 ID ko 📥 Reader (Private Group) aur doosri ID ko 🔗 Link Uploader (Target Group) banayein — dono ke beech direct RAM pipe se chunks upload honge:"
+            setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 12f
             setPadding(0, 0, 0, 10)
         })
@@ -1886,8 +1886,13 @@ class MainActivity : Activity() {
                         liveProgressText.text = pdet
                     }
 
-                    botStatusView.text = obj.optString("bot_label", "⚡ Direct RAM Pipe")
-                    destStatusView.text = "Target: " + obj.optString("dest_label", "Auto-Create New Channel")
+                    val crossLbl = obj.optString("cross_account_label", "")
+                    botStatusView.text = if (crossLbl.isNotBlank()) crossLbl else obj.optString("bot_label", "⚡ Direct RAM Pipe")
+                    destStatusView.text = if (crossLbl.isNotBlank()) {
+                        "Target: " + obj.optString("dest_label", "Auto-Create New Channel") + "\n" + crossLbl
+                    } else {
+                        "Target: " + obj.optString("dest_label", "Auto-Create New Channel")
+                    }
                     logsView.text = obj.optString("logs", "")
                     dupCountLabel.text = "Tracked Unique Media IDs: " + obj.optInt("seen_count", 0)
 
@@ -1981,58 +1986,93 @@ class MainActivity : Activity() {
                                 val aname = a.optString("name", aid)
                                 val aphone = a.optString("phone", "")
                                 val isAct = a.optBoolean("active", false)
+                                val isUp = a.optBoolean("is_uploader", false)
+
+                                val bgCol = when {
+                                    isAct -> "#064E3B"
+                                    isUp -> "#1E1B4B"
+                                    else -> "#0B1220"
+                                }
+                                val strokeCol = when {
+                                    isAct -> "#10B981"
+                                    isUp -> "#8B5CF6"
+                                    else -> "#26354D"
+                                }
+                                val roleTag = when {
+                                    isAct -> "📥 READER (Source Group)"
+                                    isUp -> "📤 LINKED UPLOADER (Target Group)"
+                                    else -> "⚪ Saved Account"
+                                }
 
                                 val row = LinearLayout(this).apply {
-                                    orientation = LinearLayout.HORIZONTAL
-                                    gravity = Gravity.CENTER_VERTICAL
-                                    background = cardBg(
-                                        if (isAct) "#064E3B" else "#0B1220",
-                                        if (isAct) "#10B981" else "#26354D"
-                                    )
+                                    orientation = LinearLayout.VERTICAL
+                                    background = cardBg(bgCol, strokeCol)
                                     setPadding(22, 16, 18, 16)
                                     val lp = LinearLayout.LayoutParams(
                                         LinearLayout.LayoutParams.MATCH_PARENT,
                                         LinearLayout.LayoutParams.WRAP_CONTENT
                                     )
-                                    lp.setMargins(0, 6, 0, 6)
+                                    lp.setMargins(0, 6, 0, 8)
                                     layoutParams = lp
                                 }
                                 row.addView(TextView(this).apply {
-                                    text = (if (isAct) "🟢 " else "⚪ ") + "$aname\n$aphone"
+                                    text = "$roleTag\n👤 $aname ($aphone)"
                                     setTextColor(Color.WHITE)
                                     textSize = 13f
-                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                    setPadding(0, 0, 0, 8)
                                 })
+
+                                val btnRow = LinearLayout(this).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                }
                                 if (!isAct) {
-                                    row.addView(Button(this).apply {
-                                        text = "Switch"
-                                        setTextColor(Color.WHITE)
-                                        textSize = 12f
-                                        isAllCaps = false
-                                        background = pillBg("#2563EB")
-                                        setPadding(20, 8, 20, 8)
-                                        setOnClickListener {
-                                            toast("Switching account...")
+                                    if (isUp) {
+                                        btnRow.addView(makeSmallBtn("❌ Unlink Uploader", "#DC2626", 1.2f, 8) {
                                             executor.execute {
-                                                val res = safeJson(pyCall("ui_switch_account", aid))
+                                                val res = safeJson(pyCall("ui_clear_upload_account"))
                                                 uiHandler.post {
-                                                    toast(res.optString("msg", "Switched"))
+                                                    toast(res.optString("msg", "Unlinked"))
                                                     refreshUiState()
                                                 }
                                             }
+                                        })
+                                    } else {
+                                        btnRow.addView(makeSmallBtn("🔗 Link Uploader", "#7C3AED", 1.2f, 8) {
+                                            toast("Linking as Target Uploader...")
+                                            executor.execute {
+                                                val res = safeJson(pyCall("ui_set_upload_account", aid))
+                                                uiHandler.post {
+                                                    toast(res.optString("msg", "Linked"))
+                                                    refreshUiState()
+                                                }
+                                            }
+                                        })
+                                    }
+                                    btnRow.addView(makeSmallBtn("📥 Make Reader", "#2563EB", 1.1f, 8) {
+                                        toast("Switching Reader account...")
+                                        executor.execute {
+                                            val res = safeJson(pyCall("ui_switch_account", aid))
+                                            uiHandler.post {
+                                                toast(res.optString("msg", "Switched"))
+                                                refreshUiState()
+                                            }
                                         }
                                     })
+                                } else {
+                                    btnRow.addView(TextView(this).apply {
+                                        text = "✅ Reads Private Group Chunks"
+                                        setTextColor(Color.parseColor("#A7F3D0"))
+                                        textSize = 12f
+                                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                    })
                                 }
-                                row.addView(Button(this).apply {
+                                btnRow.addView(Button(this).apply {
                                     text = "🗑️"
                                     setTextColor(Color.WHITE)
                                     textSize = 12f
                                     background = pillBg("#475569")
-                                    setPadding(16, 8, 16, 8)
-                                    layoutParams = LinearLayout.LayoutParams(
-                                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                                        LinearLayout.LayoutParams.WRAP_CONTENT
-                                    ).apply { setMargins(8, 0, 0, 0) }
+                                    setPadding(16, 10, 16, 10)
                                     setOnClickListener {
                                         executor.execute {
                                             val res = safeJson(pyCall("ui_remove_account", aid))
@@ -2043,6 +2083,7 @@ class MainActivity : Activity() {
                                         }
                                     }
                                 })
+                                row.addView(btnRow)
                                 accountsContainer.addView(row)
                             }
                         }
