@@ -1674,8 +1674,7 @@ class MainActivity : Activity() {
                             layoutParams = lp
                         }
                         row.addView(TextView(this).apply {
-                            text = "🔑 $tok  [$lbl]
-$st • 📱 $dev"
+                            text = "🔑 $tok  [$lbl]\n$st • 📱 $dev"
                             setTextColor(Color.WHITE)
                             textSize = 12f
                         })
