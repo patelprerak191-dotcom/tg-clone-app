@@ -1,3 +1,4 @@
+# TG Clone Pro - Engine v2
 import io
 import os
 import re
@@ -119,6 +120,9 @@ PUBLIC_LINK_PATTERN = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(?:(\d+)/)?(\d
 MENTION_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
 URL_RE = re.compile(r"(?:https?://|t\.me/)\S+", re.IGNORECASE)
 
+BUILTIN_API_ID = 2040
+BUILTIN_API_HASH = "b18441a1ff607e10a989891a5462e627"
+
 API_ID = 0
 API_HASH = ""
 ADMIN_SECRET = "admin1234"
@@ -184,9 +188,22 @@ db = {
 
 
 def get_effective_api():
-    aid = int(db.get("custom_api_id") or 0) or int(API_ID or 0)
-    ahash = (db.get("custom_api_hash") or "").strip() or (API_HASH or "").strip()
-    return aid, ahash
+    cid = int(db.get("custom_api_id") or 0)
+    chash = (db.get("custom_api_hash") or "").strip()
+    if cid and chash:
+        return cid, chash
+    bid = int(API_ID or 0)
+    bhash = (API_HASH or "").strip()
+    if bid and bhash:
+        return bid, bhash
+    return BUILTIN_API_ID, BUILTIN_API_HASH
+
+
+def ui_clear_custom_api():
+    db["custom_api_id"] = 0
+    db["custom_api_hash"] = ""
+    save_db()
+    return json.dumps({"ok": True, "msg": "Switched to Direct Number + OTP mode!"})
 
 
 def set_progress(pct, detail=""):
@@ -1703,6 +1720,10 @@ def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
     if cid_clean and chash_clean:
         db["custom_api_id"] = int(cid_clean)
         db["custom_api_hash"] = chash_clean
+        save_db()
+    elif custom_id_str == "__DIRECT__":
+        db["custom_api_id"] = 0
+        db["custom_api_hash"] = ""
         save_db()
 
     aid, ahash = get_effective_api()
