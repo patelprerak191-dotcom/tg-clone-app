@@ -192,7 +192,7 @@ class FloatingPopupService : Service() {
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 12f
-            singleLine = true
+            setSingleLine(true)
             background = boxBg("#0B1220", "#334155", 10)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(
@@ -364,7 +364,7 @@ class FloatingPopupService : Service() {
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 11f
-            singleLine = true
+            setSingleLine(true)
             background = boxBg("#0B1220", "#334155", 8)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -450,7 +450,7 @@ class FloatingPopupService : Service() {
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 11f
-            singleLine = true
+            setSingleLine(true)
             background = boxBg("#0B1220", "#334155", 8)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
