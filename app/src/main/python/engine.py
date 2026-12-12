@@ -136,6 +136,7 @@ DOWNLOAD_DIR = ""
 
 loop = None
 user_client = None
+upload_user_client = None   # Linked Account B (Target Uploader ID)
 bot_clients = {}       # username_lower -> TelegramClient
 bot_rr_index = 0
 login_client = None
@@ -160,6 +161,7 @@ db = {
     "license": None,
     "session": None,
     "active_account_id": "",
+    "upload_account_id": "",
     "accounts": [],
     "custom_api_id": 0,
     "custom_api_hash": "",
@@ -827,12 +829,52 @@ async def ensure_bot_admin_in_chat(dest_id, specific_cli=None):
     return False, last_err or "Bot is group me Admin nahi hai!"
 
 
+async def ensure_linked_uploader_connected():
+    global upload_user_client
+    up_id = str(db.get("upload_account_id") or "").strip()
+    act_id = str(db.get("active_account_id") or "").strip()
+    if not up_id or up_id == act_id:
+        if up_id and up_id == act_id:
+            db["upload_account_id"] = ""
+            save_db()
+        if upload_user_client:
+            try:
+                await upload_user_client.disconnect()
+            except Exception:
+                pass
+            upload_user_client = None
+        return None
+
+    if upload_user_client:
+        try:
+            if not upload_user_client.is_connected():
+                await upload_user_client.connect()
+            if await upload_user_client.is_user_authorized():
+                return upload_user_client
+        except Exception:
+            pass
+
+    await connect_linked_uploader()
+    if upload_user_client and upload_user_client.is_connected():
+        try:
+            if await upload_user_client.is_user_authorized():
+                return upload_user_client
+        except Exception:
+            pass
+    return None
+
+
 async def pick_next_uploader(dest_id, prefer_bot=True):
     """
-    Round-robin rotates across all connected admin bots in bot_pool.
-    Falls back to user_client if no bot is admin in dest_id.
+    1. If a second Telegram ID is linked as Uploader (Cross-Account RAM Pipe), use it.
+    2. Otherwise round-robin rotates across connected admin bots in bot_pool.
+    3. Falls back to user_client.
     """
     global bot_rr_index
+    linked_ul = await ensure_linked_uploader_connected()
+    if linked_ul:
+        return linked_ul, False
+
     if not prefer_bot or not db.get("bot_pool"):
         return user_client, False
 
@@ -894,12 +936,13 @@ def get_msg_topic_id(msg):
     return 1
 
 
-async def sync_topics_to_forum(source_id, dest_id):
+async def sync_topics_to_forum(source_id, dest_id, dest_client=None):
+    dcli = dest_client or user_client
     topic_map = {"1": 1}
     try:
         existing_dest = {}
         try:
-            d_res = await user_client(GetForumTopicsRequest(
+            d_res = await dcli(GetForumTopicsRequest(
                 channel=dest_id, offset_date=0, offset_id=0, offset_topic=0, limit=100
             ))
             for dt in d_res.topics:
@@ -918,7 +961,7 @@ async def sync_topics_to_forum(source_id, dest_id):
                 topic_map[str(t.id)] = existing_dest[key_title]
                 continue
             try:
-                upd = await user_client(CreateForumTopicRequest(channel=dest_id, title=t.title))
+                upd = await dcli(CreateForumTopicRequest(channel=dest_id, title=t.title))
                 new_tid = 1
                 for u in upd.updates:
                     if hasattr(u, "message") and hasattr(u.message, "id"):
@@ -936,8 +979,9 @@ async def sync_topics_to_forum(source_id, dest_id):
     return topic_map
 
 
-async def create_forum_and_topics(source_id, new_title, orig_title):
-    created = await user_client(CreateChannelRequest(
+async def create_forum_and_topics(source_id, new_title, orig_title, dest_client=None):
+    dcli = dest_client or user_client
+    created = await dcli(CreateChannelRequest(
         title=new_title,
         about=f"Auto backup of {orig_title}",
         megagroup=True
@@ -945,13 +989,14 @@ async def create_forum_and_topics(source_id, new_title, orig_title):
     dest_chat = created.chats[0]
     dest_id = int(f"-100{dest_chat.id}")
 
-    await user_client(ToggleForumRequest(channel=dest_chat, enabled=True))
+    await dcli(ToggleForumRequest(channel=dest_chat, enabled=True))
     await asyncio.sleep(2)
-    topic_map = await sync_topics_to_forum(source_id, dest_id)
+    topic_map = await sync_topics_to_forum(source_id, dest_id, dest_client=dcli)
     return dest_id, topic_map
 
 
-async def get_dest_topic_id(source_id, dest_id, msg, topic_map):
+async def get_dest_topic_id(source_id, dest_id, msg, topic_map, dest_client=None):
+    dcli = dest_client or user_client
     src_tid = str(get_msg_topic_id(msg))
     if src_tid in topic_map:
         return topic_map[src_tid]
@@ -964,7 +1009,7 @@ async def get_dest_topic_id(source_id, dest_id, msg, topic_map):
             if str(t.id) == src_tid:
                 title = t.title
                 break
-        upd = await user_client(CreateForumTopicRequest(channel=dest_id, title=title))
+        upd = await dcli(CreateForumTopicRequest(channel=dest_id, title=title))
         new_tid = 1
         for u in upd.updates:
             if hasattr(u, "message") and hasattr(u.message, "id"):
@@ -1065,13 +1110,14 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
         return "skipped"
 
     uploader, is_bot_up = await pick_next_uploader(dest_id, prefer_bot=use_bot)
+    is_cross_user = (uploader is not user_client) and not is_bot_up
     safe = is_safe_mode()
     is_media = bool(fresh.media and not isinstance(fresh.media, MessageMediaWebPage))
     clean_caption = apply_caption_rules(fresh.text or "", is_media=is_media)
 
     if is_media and (fresh.document or fresh.photo):
-        # 1. Fast Path: 0-Data Cloud Copy when Direct Mode & group allows forwarding
-        if not is_bot_up and not (custom_name or "").strip() and not getattr(fresh, "noforwards", False):
+        # 1. Fast Path: 0-Data Cloud Copy ONLY when same account & group allows forwarding
+        if not is_bot_up and not is_cross_user and not (custom_name or "").strip() and not getattr(fresh, "noforwards", False):
             try:
                 await user_client.send_file(
                     dest_id,
@@ -1158,7 +1204,12 @@ async def transfer_single_message(source_id, msg_id, dest_id, reply_to_id, use_b
                     except Exception:
                         pass
 
-                stream_prefix = f"🤖⚡ {label} RAM Pipe" if is_bot_up else f"⚡ {label} RAM Pipe"
+                if is_cross_user:
+                    stream_prefix = f"🔗⚡ {label} Cross-ID RAM"
+                elif is_bot_up:
+                    stream_prefix = f"🤖⚡ {label} RAM Pipe"
+                else:
+                    stream_prefix = f"⚡ {label} RAM Pipe"
                 stream_cb = make_progress_cb(stream_prefix, update_group_status)
 
                 up = await stream_transfer_file(
@@ -1215,7 +1266,8 @@ async def copy_monitor_msg(mon, msg_id):
 
             reply_to_id = dest_topic
             if mode == "all_topics" and mon.get("dest_is_forum", True):
-                reply_to_id = await get_dest_topic_id(source_id, dest_id, fresh, mon.setdefault("topic_map", {"1": 1}))
+                dcli = await ensure_linked_uploader_connected() or user_client
+                reply_to_id = await get_dest_topic_id(source_id, dest_id, fresh, mon.setdefault("topic_map", {"1": 1}), dest_client=dcli)
 
             kind = await transfer_single_message(
                 source_id, msg_id, dest_id, reply_to_id, use_bot, f"Mon #{msg_id}", "mon"
@@ -1409,7 +1461,8 @@ async def run_clone_task():
 
                     reply_to_id = dest_topic
                     if mode == "all_topics" and dest_is_forum:
-                        reply_to_id = await get_dest_topic_id(src_id, dest_id, fresh, job.setdefault("topic_map", {"1": 1}))
+                        dcli = await ensure_linked_uploader_connected() or user_client
+                        reply_to_id = await get_dest_topic_id(src_id, dest_id, fresh, job.setdefault("topic_map", {"1": 1}), dest_client=dcli)
 
                     kind = await transfer_single_message(
                         src_id, fresh.id, dest_id, reply_to_id, use_bot, f"[{copied+1}/{total}]", "cln"
@@ -1640,6 +1693,9 @@ async def connect_saved_session():
 
         add_log(f"🟢 Connected: {full_name} ({phone_str}) • 24/7 Active")
 
+        if db.get("upload_account_id"):
+            await connect_linked_uploader()
+
         if db.get("bot_pool"):
             await connect_all_bots()
 
@@ -1794,6 +1850,109 @@ def ui_verify_2fa(password):
         return json.dumps({"ok": False, "msg": str(e)})
 
 
+async def connect_linked_uploader():
+    global upload_user_client
+    up_id = str(db.get("upload_account_id") or "").strip()
+    act_id = str(db.get("active_account_id") or "").strip()
+    if not up_id or up_id == act_id:
+        if upload_user_client:
+            try:
+                await upload_user_client.disconnect()
+            except Exception:
+                pass
+            upload_user_client = None
+        return False
+
+    target = None
+    for a in db.get("accounts", []):
+        if str(a.get("id")) == up_id:
+            target = a
+            break
+    if not target or not target.get("session"):
+        db["upload_account_id"] = ""
+        save_db()
+        return False
+
+    aid, ahash = get_effective_api()
+    if not aid or not ahash:
+        return False
+
+    try:
+        if upload_user_client:
+            try:
+                await upload_user_client.disconnect()
+            except Exception:
+                pass
+            upload_user_client = None
+
+        cli = TelegramClient(StringSession(target["session"]), aid, ahash)
+        await cli.connect()
+        if not await cli.is_user_authorized():
+            add_log(f"⚠️ Linked Uploader ({target.get('name', up_id)}) session expired.")
+            db["upload_account_id"] = ""
+            save_db()
+            return False
+
+        upload_user_client = cli
+        add_log(f"🔗 Linked Uploader Active: {target.get('name', up_id)} ({target.get('phone', '')})")
+        return True
+    except Exception as e:
+        add_log(f"⚠️ Linked Uploader error: {e}")
+        return False
+
+
+def ui_set_upload_account(acc_id):
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Pehle chal raha task Pause/Stop karein!"})
+
+    aid_str = str(acc_id or "").strip()
+    if aid_str == str(db.get("active_account_id") or "").strip():
+        return json.dumps({"ok": False, "msg": "Ye ID pehle se Reader (Source) hai! Doosri ID ko Uploader link karein."})
+
+    target = None
+    for a in db.get("accounts", []):
+        if str(a.get("id")) == aid_str:
+            target = a
+            break
+    if not target:
+        return json.dumps({"ok": False, "msg": "Account nahi mila!"})
+
+    async def _task():
+        db["upload_account_id"] = aid_str
+        save_db()
+        ok = await connect_linked_uploader()
+        if ok:
+            return {"ok": True, "msg": f"🔗 Linked {target['name']} as Target Uploader!"}
+        return {"ok": False, "msg": "Uploader account connect nahi ho paya (dobara login karein)."}
+
+    try:
+        return json.dumps(run_coro(_task(), 25))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_clear_upload_account():
+    async def _task():
+        global upload_user_client
+        if upload_user_client:
+            try:
+                await upload_user_client.disconnect()
+            except Exception:
+                pass
+            upload_user_client = None
+        db["upload_account_id"] = ""
+        save_db()
+        add_log("🔓 Linked Uploader ID unlinked.")
+        return {"ok": True, "msg": "Uploader ID unlinked!"}
+
+    try:
+        return json.dumps(run_coro(_task(), 12))
+    except Exception as e:
+        db["upload_account_id"] = ""
+        save_db()
+        return json.dumps({"ok": True, "msg": f"Unlinked ({e})"})
+
+
 def ui_switch_account(acc_id):
     if (current_task and not current_task.done()) or monitor_busy:
         return json.dumps({"ok": False, "msg": "Pehle chal raha task Pause/Stop karein!"})
@@ -1809,9 +1968,11 @@ def ui_switch_account(acc_id):
     async def _task():
         db["session"] = target["session"]
         db["active_account_id"] = str(target["id"])
+        if str(db.get("upload_account_id") or "") == str(target["id"]):
+            db["upload_account_id"] = ""
         save_db()
         await connect_saved_session()
-        return {"ok": True, "msg": f"Switched to {target['name']}!"}
+        return {"ok": True, "msg": f"Switched Reader to {target['name']}!"}
 
     try:
         return json.dumps(run_coro(_task(), 25))
@@ -1822,6 +1983,8 @@ def ui_switch_account(acc_id):
 def ui_remove_account(acc_id):
     accs = db.get("accounts", [])
     db["accounts"] = [a for a in accs if str(a.get("id")) != str(acc_id)]
+    if str(db.get("upload_account_id")) == str(acc_id):
+        db["upload_account_id"] = ""
     if str(db.get("active_account_id")) == str(acc_id):
         if db["accounts"]:
             db["session"] = db["accounts"][0]["session"]
@@ -2037,9 +2200,22 @@ def ui_get_dialogs():
         if not await ensure_user_connected():
             return {"ok": False, "msg": "Login first!", "chats": []}
         chats = []
+        seen_ids = set()
+        linked_ul = await ensure_linked_uploader_connected()
+        if linked_ul:
+            async for d in linked_ul.iter_dialogs(limit=80):
+                if d.is_group or d.is_channel:
+                    cid_s = str(d.id)
+                    seen_ids.add(cid_s)
+                    chats.append({"id": cid_s, "title": f"📤 [Uploader ID] {d.name or cid_s}"})
         async for d in user_client.iter_dialogs(limit=80):
             if d.is_group or d.is_channel:
-                chats.append({"id": str(d.id), "title": d.name or str(d.id)})
+                cid_s = str(d.id)
+                if cid_s in seen_ids:
+                    continue
+                seen_ids.add(cid_s)
+                prefix = "📥 [Reader ID] " if linked_ul else ""
+                chats.append({"id": cid_s, "title": f"{prefix}{d.name or cid_s}"})
         return {"ok": True, "chats": chats}
 
     try:
@@ -2059,6 +2235,9 @@ def ui_set_dest_group(dest_input):
     async def _task():
         if not await ensure_user_connected():
             return {"ok": False, "msg": "Login first!"}
+        linked_ul = await ensure_linked_uploader_connected()
+        resolver = linked_ul or user_client
+
         dest_id = None
         dest_topic = None
         m = LINK_PATTERN.search(raw)
@@ -2069,17 +2248,27 @@ def ui_set_dest_group(dest_input):
             dest_id = int(raw)
         else:
             clean = raw.replace("https://t.me/", "").replace("http://t.me/", "").strip("/@")
-            ent = await user_client.get_entity(clean)
+            try:
+                ent = await resolver.get_entity(clean)
+            except Exception:
+                ent = await user_client.get_entity(clean)
             dest_id = int(f"-100{ent.id}") if (hasattr(ent, "broadcast") or hasattr(ent, "megagroup")) else ent.id
 
-        ent = await user_client.get_entity(dest_id)
+        try:
+            ent = await resolver.get_entity(dest_id)
+        except Exception:
+            ent = await user_client.get_entity(dest_id)
         title = getattr(ent, "title", str(dest_id))
         is_forum = bool(getattr(ent, "forum", False))
 
         bot_ok = False
-        bot_note = "No Bots in Pool (Direct RAM Pipe)"
-        if db.get("bot_pool"):
+        if linked_ul:
+            up_acc = next((a for a in db.get("accounts", []) if str(a.get("id")) == str(db.get("upload_account_id"))), {})
+            bot_note = f"🔗 Cross-ID RAM Uploader: {up_acc.get('name', 'Linked Account')}"
+        elif db.get("bot_pool"):
             bot_ok, bot_note = await ensure_bot_admin_in_chat(dest_id)
+        else:
+            bot_note = "No Bots in Pool (Direct RAM Pipe)"
 
         db["dest_chat"] = {
             "id": dest_id,
@@ -2244,16 +2433,19 @@ def ui_confirm_clone():
         dest_topic = None
         dest_is_forum = False
 
+        linked_ul = await ensure_linked_uploader_connected()
+        dcli = linked_ul or user_client
+
         if dest_cfg:
             dest_id = dest_cfg["id"]
             new_title = dest_cfg["title"]
             dest_topic = dest_cfg.get("topic_id")
             dest_is_forum = bool(dest_cfg.get("is_forum", False))
             if mode == "all_topics" and dest_is_forum:
-                tmap = await sync_topics_to_forum(pv["source_id"], dest_id)
+                tmap = await sync_topics_to_forum(pv["source_id"], dest_id, dest_client=dcli)
             else:
                 tmap = {}
-            if db.get("bot_pool"):
+            if not linked_ul and db.get("bot_pool"):
                 ok, bmsg = await ensure_bot_admin_in_chat(dest_id)
                 use_bot = ok
                 if not ok:
@@ -2261,15 +2453,15 @@ def ui_confirm_clone():
         else:
             if mode == "all_topics":
                 new_title = f"{pv['orig_title']} (Backup Topics)"
-                dest_id, tmap = await create_forum_and_topics(pv["source_id"], new_title, pv["orig_title"])
+                dest_id, tmap = await create_forum_and_topics(pv["source_id"], new_title, pv["orig_title"], dest_client=dcli)
                 dest_is_forum = True
             else:
                 suf = f"Topic {pv['topic_id']} (Backup)" if mode == "only_topic" else "(Backup)"
                 new_title = f"{pv['orig_title']} {suf}"
-                cr = await user_client(CreateChannelRequest(title=new_title, about="Auto Backup", megagroup=False))
+                cr = await dcli(CreateChannelRequest(title=new_title, about="Auto Backup", megagroup=False))
                 dest_id = int(f"-100{cr.chats[0].id}")
                 tmap = {}
-            if db.get("bot_pool"):
+            if not linked_ul and db.get("bot_pool"):
                 use_bot = await try_promote_bots_in_new_chat(dest_id)
 
         db["clone_job"] = {
@@ -2322,30 +2514,33 @@ def ui_add_monitor(mode, range_mode, link):
         dest_topic = None
         dest_is_forum = False
 
+        linked_ul = await ensure_linked_uploader_connected()
+        dcli = linked_ul or user_client
+
         if dest_cfg:
             dest_id = dest_cfg["id"]
             new_title = dest_cfg["title"]
             dest_topic = dest_cfg.get("topic_id")
             dest_is_forum = bool(dest_cfg.get("is_forum", False))
             if mode == "all_topics" and dest_is_forum:
-                tmap = await sync_topics_to_forum(src_id, dest_id)
+                tmap = await sync_topics_to_forum(src_id, dest_id, dest_client=dcli)
             else:
                 tmap = {}
-            if db.get("bot_pool"):
+            if not linked_ul and db.get("bot_pool"):
                 ok, _ = await ensure_bot_admin_in_chat(dest_id)
                 use_bot = ok
         else:
             if mode == "all_topics":
                 new_title = f"{title} (Live Topics)"
-                dest_id, tmap = await create_forum_and_topics(src_id, new_title, title)
+                dest_id, tmap = await create_forum_and_topics(src_id, new_title, title, dest_client=dcli)
                 dest_is_forum = True
             else:
                 suf = f"Topic {topic_id} (Live)" if mode == "only_topic" else "(Live)"
                 new_title = f"{title} {suf}"
-                cr = await user_client(CreateChannelRequest(title=new_title, about="24/7 Live Backup", megagroup=False))
+                cr = await dcli(CreateChannelRequest(title=new_title, about="24/7 Live Backup", megagroup=False))
                 dest_id = int(f"-100{cr.chats[0].id}")
                 tmap = {}
-            if db.get("bot_pool"):
+            if not linked_ul and db.get("bot_pool"):
                 use_bot = await try_promote_bots_in_new_chat(dest_id)
 
         rmode = (range_mode or "all").strip().lower()
@@ -2476,13 +2671,30 @@ def ui_get_state():
 
     accs_out = []
     active_id = str(db.get("active_account_id") or "")
+    upload_id = str(db.get("upload_account_id") or "")
+    reader_name = ""
+    uploader_name = ""
     for a in db.get("accounts", []):
+        aid_s = str(a.get("id"))
+        is_act = (aid_s == active_id)
+        is_up = (aid_s == upload_id) and not is_act
+        if is_act:
+            reader_name = a.get("name", aid_s)
+        if is_up:
+            uploader_name = a.get("name", aid_s)
         accs_out.append({
-            "id": str(a.get("id")),
+            "id": aid_s,
             "name": a.get("name", ""),
             "phone": a.get("phone", ""),
-            "active": str(a.get("id")) == active_id
+            "active": is_act,
+            "is_uploader": is_up
         })
+
+    cross_label = ""
+    if reader_name and uploader_name:
+        cross_label = f"🔗 Cross-ID RAM: {reader_name} (Reader) → {uploader_name} (Uploader)"
+        if dest:
+            dest_label = f"{dest['title']} (🔗 {uploader_name})"
 
     return json.dumps({
         "licensed": is_licensed(),
@@ -2495,6 +2707,7 @@ def ui_get_state():
         "bot_label": bot_label,
         "bot_usernames": bot_names,
         "dest_label": dest_label,
+        "cross_account_label": cross_label,
         "safe_mode": is_safe_mode(),
         "caption_rules": db.get("caption_rules", {}),
         "filters": db.get("filters", {}),
