@@ -12,7 +12,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.provider.OpenableColumns
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaDrm
 import android.net.Uri
@@ -77,12 +79,19 @@ class MainActivity : Activity() {
     private lateinit var chatListSection: LinearLayout
     private lateinit var chatRoomSection: LinearLayout
     private lateinit var chatSearchInput: EditText
+    private lateinit var chatCountLabel: TextView
     private lateinit var chatFilterAllBtn: Button
     private lateinit var chatFilterChanBtn: Button
     private lateinit var chatFilterGrpBtn: Button
     private lateinit var chatFilterPrivBtn: Button
+    private lateinit var chatFilterArchBtn: Button
     private lateinit var chatDialogsContainer: LinearLayout
     private lateinit var chatRoomTitleView: TextView
+    private lateinit var chatRoomSubView: TextView
+    private lateinit var chatTopicsScroll: HorizontalScrollView
+    private lateinit var chatTopicsRow: LinearLayout
+    private lateinit var chatPinnedBanner: TextView
+    private lateinit var chatJoinBtn: Button
     private lateinit var chatMessagesContainer: LinearLayout
     private lateinit var chatReplyBar: LinearLayout
     private lateinit var chatReplyLabel: TextView
@@ -91,11 +100,14 @@ class MainActivity : Activity() {
     private var selectedChatFilter = "all"
     private var activeOpenChatId = ""
     private var activeOpenChatTitle = ""
+    private var activeTopicId = 0
+    private var activeChatIsForum = false
     private var oldestLoadedMsgId = 0
     private var chatReplyToMsgId = 0
     private var localStreamPort = 0
     private var lastChatAccSig = ""
     private var chatsLoadedOnce = false
+    private var cachedDialogsList = JSONArray()
 
     // Clone Tab Views
     private lateinit var destStatusView: TextView
@@ -141,6 +153,7 @@ class MainActivity : Activity() {
         private const val UPDATE_NOTIF_ID = 9001
         private const val REQ_UNKNOWN_SOURCES = 202
         private const val REQ_OVERLAY_PERMISSION = 203
+        private const val REQ_PICK_CHAT_FILE = 204
     }
 
     private val pollRunnable = object : Runnable {
@@ -283,6 +296,9 @@ class MainActivity : Activity() {
             } else {
                 toast("⚠️ Overlay permission allow karein tabhi floating popup dikhega!")
             }
+        } else if (requestCode == REQ_PICK_CHAT_FILE && resultCode == RESULT_OK) {
+            val fileUri = data?.data ?: return
+            handlePickedChatAttachment(fileUri)
         }
     }
 
@@ -1496,7 +1512,7 @@ class MainActivity : Activity() {
         chatAccCard.addView(accHScroll)
         tabPageChats.addView(chatAccCard)
 
-        // SECTION A: ALL CHATS, GROUPS & CHANNELS LIST
+        // SECTION A: ALL CHATS, GROUPS, CHANNELS & ARCHIVED LIST
         chatListSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1506,7 +1522,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         chatSearchInput = EditText(this).apply {
-            hint = "🔍 Search channels, groups, chats..."
+            hint = "🔍 Search channel, @username, or paste t.me link..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 13f
@@ -1549,19 +1565,35 @@ class MainActivity : Activity() {
         searchRow.addView(refreshChatsBtn)
         searchCard.addView(searchRow)
 
+        val filterHScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 10, 0, 4)
+        }
         val filterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 10, 0, 2)
         }
-        chatFilterAllBtn = makeSmallBtn("🌐 All", "#2563EB", 1f, 6) { setChatCategoryFilter("all") }.apply { textSize = 11f; setPadding(8, 12, 8, 12) }
-        chatFilterChanBtn = makeSmallBtn("📢 Channels", "#0B1220", 1.15f, 6) { setChatCategoryFilter("channel") }.apply { textSize = 11f; setPadding(8, 12, 8, 12) }
-        chatFilterGrpBtn = makeSmallBtn("👥 Groups", "#0B1220", 1.05f, 6) { setChatCategoryFilter("group") }.apply { textSize = 11f; setPadding(8, 12, 8, 12) }
-        chatFilterPrivBtn = makeSmallBtn("👤 Chats", "#0B1220", 1f, 0) { setChatCategoryFilter("private") }.apply { textSize = 11f; setPadding(8, 12, 8, 12) }
-        filterRow.addView(chatFilterAllBtn)
-        filterRow.addView(chatFilterChanBtn)
-        filterRow.addView(chatFilterGrpBtn)
-        filterRow.addView(chatFilterPrivBtn)
-        searchCard.addView(filterRow)
+        chatFilterAllBtn = Button(this).apply { text = "🌐 All"; textSize = 11f; isAllCaps = false; setPadding(22, 12, 22, 12); setOnClickListener { setChatCategoryFilter("all") } }
+        chatFilterChanBtn = Button(this).apply { text = "📢 Channels"; textSize = 11f; isAllCaps = false; setPadding(22, 12, 22, 12); setOnClickListener { setChatCategoryFilter("channel") } }
+        chatFilterGrpBtn = Button(this).apply { text = "👥 Groups"; textSize = 11f; isAllCaps = false; setPadding(22, 12, 22, 12); setOnClickListener { setChatCategoryFilter("group") } }
+        chatFilterPrivBtn = Button(this).apply { text = "👤 Private"; textSize = 11f; isAllCaps = false; setPadding(22, 12, 22, 12); setOnClickListener { setChatCategoryFilter("private") } }
+        chatFilterArchBtn = Button(this).apply { text = "📦 Archived"; textSize = 11f; isAllCaps = false; setPadding(22, 12, 22, 12); setOnClickListener { setChatCategoryFilter("archived") } }
+        for (b in listOf(chatFilterAllBtn, chatFilterChanBtn, chatFilterGrpBtn, chatFilterPrivBtn, chatFilterArchBtn)) {
+            b.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 8, 0) }
+            filterRow.addView(b)
+        }
+        filterHScroll.addView(filterRow)
+        searchCard.addView(filterHScroll)
+
+        chatCountLabel = TextView(this).apply {
+            text = "All joined channels, groups & archived chats"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11f
+            setPadding(4, 4, 4, 0)
+        }
+        searchCard.addView(chatCountLabel)
         chatListSection.addView(searchCard)
 
         chatDialogsContainer = LinearLayout(this).apply {
@@ -1570,7 +1602,7 @@ class MainActivity : Activity() {
         chatListSection.addView(chatDialogsContainer)
         tabPageChats.addView(chatListSection)
 
-        // SECTION B: OPENED CHAT ROOM (MESSAGES, ONLINE VIDEO PLAYER, RAM TRANSFER, SEND MESSAGE)
+        // SECTION B: FULL TELEGRAM-STYLE CHAT ROOM
         chatRoomSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -1591,40 +1623,108 @@ class MainActivity : Activity() {
             setPadding(20, 10, 20, 10)
             setOnClickListener {
                 activeOpenChatId = ""
+                activeTopicId = 0
                 chatReplyToMsgId = 0
                 chatReplyBar.visibility = View.GONE
                 chatRoomSection.visibility = View.GONE
                 chatListSection.visibility = View.VISIBLE
             }
         }
+        val titleStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 0, 10, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
         chatRoomTitleView = TextView(this).apply {
             text = "Chat"
             setTextColor(Color.WHITE)
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(16, 0, 12, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        chatRoomSubView = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 11f
+        }
+        titleStack.addView(chatRoomTitleView)
+        titleStack.addView(chatRoomSubView)
+
         val roomRefreshBtn = Button(this).apply {
             text = "🔄"
             setTextColor(Color.WHITE)
             textSize = 13f
             background = pillBg("#0284C7")
-            setPadding(18, 10, 18, 10)
+            setPadding(16, 10, 16, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 6, 0) }
             setOnClickListener {
                 if (activeOpenChatId.isNotBlank()) {
-                    openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = false)
+                    openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
                 }
             }
         }
+        val roomMenuBtn = Button(this).apply {
+            text = "⋮"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#334155")
+            setPadding(18, 10, 18, 10)
+            setOnClickListener { showChatRoomOptionsDialog() }
+        }
         roomTopRow.addView(backToChatsBtn)
-        roomTopRow.addView(chatRoomTitleView)
+        roomTopRow.addView(titleStack)
         roomTopRow.addView(roomRefreshBtn)
+        roomTopRow.addView(roomMenuBtn)
         roomHeaderCard.addView(roomTopRow)
+
+        // Pinned message bar inside chat
+        chatPinnedBanner = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#FDE68A"))
+            textSize = 12f
+            background = cardBg("#0B1220", "#D97706")
+            setPadding(18, 10, 18, 10)
+            visibility = View.GONE
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 10, 0, 0)
+            layoutParams = lp
+        }
+        roomHeaderCard.addView(chatPinnedBanner)
+
+        // Forum Topics horizontal bar (shown automatically for Forum groups)
+        chatTopicsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            setPadding(0, 10, 0, 2)
+        }
+        chatTopicsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        chatTopicsScroll.addView(chatTopicsRow)
+        roomHeaderCard.addView(chatTopicsScroll)
+
+        // Join button if viewing an unjoined public channel
+        chatJoinBtn = makeBtn("➕ Join Channel / Group", "#10B981") {
+            if (activeOpenChatId.isBlank()) return@makeBtn
+            executor.execute {
+                val res = safeJson(pyCall("ui_chat_msg_action", selectedChatAccId, activeOpenChatId, 0, "join", ""))
+                uiHandler.post {
+                    toast(res.optString("msg", "Joined"))
+                    openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
+                }
+            }
+        }.apply { visibility = View.GONE }
+        roomHeaderCard.addView(chatJoinBtn)
 
         roomHeaderCard.addView(makeBtn("⬆️ Load Older Messages", "#1E293B") {
             if (activeOpenChatId.isNotBlank() && oldestLoadedMsgId > 0) {
-                openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = true)
+                openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = true, topicId = activeTopicId)
             }
         })
         chatRoomSection.addView(roomHeaderCard)
@@ -1634,7 +1734,7 @@ class MainActivity : Activity() {
         }
         chatRoomSection.addView(chatMessagesContainer)
 
-        // Bottom Message & Reply Composer Card
+        // Bottom Telegram-Style Composer (Attachment + Reply Quote + Text + Send)
         val composerCard = makeCard("#111C33", "#334155")
         chatReplyBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1674,8 +1774,31 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val attachFileBtn = Button(this).apply {
+            text = "📎"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            background = pillBg("#334155")
+            setPadding(18, 14, 18, 14)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 8, 0) }
+            setOnClickListener {
+                if (activeOpenChatId.isBlank()) return@setOnClickListener
+                try {
+                    val pick = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        type = "*/*"
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                    }
+                    startActivityForResult(Intent.createChooser(pick, "Select Photo, Video or File"), REQ_PICK_CHAT_FILE)
+                } catch (e: Exception) {
+                    toast("Picker error: ${e.message}")
+                }
+            }
+        }
         chatMsgInput = EditText(this).apply {
-            hint = "Write a message..."
+            hint = "Message..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 14f
@@ -1686,29 +1809,28 @@ class MainActivity : Activity() {
             }
             setPadding(20, 16, 20, 16)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(0, 0, 10, 0)
+                setMargins(0, 0, 8, 0)
             }
         }
         val sendChatMsgBtn = Button(this).apply {
-            text = "Send ➤"
+            text = "➤"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            isAllCaps = false
             background = pillBg("#10B981")
-            setPadding(24, 16, 24, 16)
+            setPadding(24, 14, 24, 14)
             setOnClickListener {
                 val msgTxt = chatMsgInput.text.toString().trim()
                 if (msgTxt.isBlank() || activeOpenChatId.isBlank()) return@setOnClickListener
                 chatMsgInput.setText("")
-                val repId = chatReplyToMsgId
+                val repId = if (chatReplyToMsgId > 0) chatReplyToMsgId else activeTopicId
                 chatReplyToMsgId = 0
                 chatReplyBar.visibility = View.GONE
                 executor.execute {
                     val res = safeJson(pyCall("ui_chat_send_text", selectedChatAccId, activeOpenChatId, msgTxt, repId))
                     uiHandler.post {
                         if (res.optBoolean("ok")) {
-                            openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = false)
+                            openChatRoom(activeOpenChatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
                         } else {
                             toast(res.optString("msg", "Send failed"))
                         }
@@ -1716,6 +1838,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        composeRow.addView(attachFileBtn)
         composeRow.addView(chatMsgInput)
         composeRow.addView(sendChatMsgBtn)
         composerCard.addView(composeRow)
@@ -2109,7 +2232,8 @@ class MainActivity : Activity() {
             Pair("all", chatFilterAllBtn),
             Pair("channel", chatFilterChanBtn),
             Pair("group", chatFilterGrpBtn),
-            Pair("private", chatFilterPrivBtn)
+            Pair("private", chatFilterPrivBtn),
+            Pair("archived", chatFilterArchBtn)
         )
         for ((key, btn) in map) {
             val sel = (key == filterType)
@@ -2126,7 +2250,7 @@ class MainActivity : Activity() {
     private fun loadInAppChatsList() {
         chatDialogsContainer.removeAllViews()
         chatDialogsContainer.addView(TextView(this).apply {
-            text = "⏳ Loading Telegram chats, groups & channels..."
+            text = "⏳ Loading ALL joined channels, groups & archived chats..."
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 13f
             setPadding(12, 24, 12, 24)
@@ -2154,9 +2278,12 @@ class MainActivity : Activity() {
                 if (p > 0) localStreamPort = p
 
                 val arr = res.optJSONArray("chats") ?: JSONArray()
+                cachedDialogsList = arr
+                chatCountLabel.text = "Showing ${arr.length()} chats/channels (Main + Archived included)"
+
                 if (arr.length() == 0) {
                     chatDialogsContainer.addView(TextView(this).apply {
-                        text = "No chats found for this filter."
+                        text = "No chats found. Try searching by name, @username, or pasting t.me link."
                         setTextColor(Color.parseColor("#94A3B8"))
                         textSize = 13f
                         setPadding(12, 20, 12, 20)
@@ -2169,22 +2296,30 @@ class MainActivity : Activity() {
                     val cid = item.getString("id")
                     val ctitle = item.optString("title", cid)
                     val ctype = item.optString("type", "group")
+                    val isForum = item.optBoolean("is_forum", false)
+                    val isArch = item.optBoolean("archived", false)
+                    val isPinned = item.optBoolean("pinned", false)
                     val unread = item.optInt("unread", 0)
                     val lastMsg = item.optString("last_msg", "")
                     val lastTime = item.optString("last_time", "")
                     val isRestr = item.optBoolean("restricted", false)
 
-                    val icon = when (ctype) {
-                        "channel" -> "📢"
-                        "group" -> "👥"
+                    val icon = when {
+                        isForum -> "🗂️"
+                        ctype == "channel" -> "📢"
+                        ctype == "group" -> "👥"
                         else -> "👤"
                     }
-                    val lockTag = if (isRestr) " 🔒" else ""
+                    val badges = buildString {
+                        if (isPinned) append(" 📌")
+                        if (isRestr) append(" 🔒")
+                        if (isArch) append(" [Archived]")
+                    }
 
                     val card = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        background = cardBg("#162032", "#26354D")
+                        background = cardBg("#162032", if (isPinned) "#3B82F6" else "#26354D")
                         setPadding(24, 18, 20, 18)
                         val lp = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2193,7 +2328,8 @@ class MainActivity : Activity() {
                         lp.setMargins(0, 0, 0, 12)
                         layoutParams = lp
                         setOnClickListener {
-                            openChatRoom(cid, ctitle, loadOlder = false)
+                            activeTopicId = 0
+                            openChatRoom(cid, ctitle, loadOlder = false, topicId = 0)
                         }
                     }
 
@@ -2202,7 +2338,7 @@ class MainActivity : Activity() {
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     }
                     leftCol.addView(TextView(this).apply {
-                        text = "$icon $ctitle$lockTag"
+                        text = "$icon $ctitle$badges"
                         setTextColor(Color.WHITE)
                         textSize = 14f
                         typeface = Typeface.DEFAULT_BOLD
@@ -2252,9 +2388,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openChatRoom(chatId: String, chatTitle: String, loadOlder: Boolean) {
+    private fun openChatRoom(chatId: String, chatTitle: String, loadOlder: Boolean, topicId: Int = 0) {
         activeOpenChatId = chatId
         activeOpenChatTitle = chatTitle
+        activeTopicId = topicId
         chatRoomTitleView.text = chatTitle
         chatListSection.visibility = View.GONE
         chatRoomSection.visibility = View.VISIBLE
@@ -2264,7 +2401,7 @@ class MainActivity : Activity() {
             oldestLoadedMsgId = 0
             chatMessagesContainer.removeAllViews()
             chatMessagesContainer.addView(TextView(this).apply {
-                text = "⏳ Loading messages & media..."
+                text = "⏳ Loading messages, topics & media..."
                 setTextColor(Color.parseColor("#38BDF8"))
                 textSize = 13f
                 setPadding(12, 24, 12, 24)
@@ -2275,7 +2412,7 @@ class MainActivity : Activity() {
 
         val acc = selectedChatAccId
         executor.execute {
-            val res = safeJson(pyCall("ui_chat_get_messages", acc, chatId, offsetArg, 25))
+            val res = safeJson(pyCall("ui_chat_get_messages", acc, chatId, offsetArg, topicId, 30))
             uiHandler.post {
                 if (!loadOlder) {
                     chatMessagesContainer.removeAllViews()
@@ -2287,11 +2424,62 @@ class MainActivity : Activity() {
                 val p = res.optInt("stream_port", 0)
                 if (p > 0) localStreamPort = p
 
+                val subInfo = res.optString("sub_info", "")
+                chatRoomSubView.text = subInfo
+                chatRoomSubView.visibility = if (subInfo.isNotBlank()) View.VISIBLE else View.GONE
+
+                val isLeft = res.optBoolean("is_left", false)
+                chatJoinBtn.visibility = if (isLeft) View.VISIBLE else View.GONE
+
+                val pinTxt = res.optString("pinned_preview", "")
+                chatPinnedBanner.text = pinTxt
+                chatPinnedBanner.visibility = if (pinTxt.isNotBlank()) View.VISIBLE else View.GONE
+
+                // Render Forum Topics bar if group has Topics
+                activeChatIsForum = res.optBoolean("is_forum", false)
+                val topicsArr = res.optJSONArray("topics") ?: JSONArray()
+                if (activeChatIsForum && topicsArr.length() > 0) {
+                    chatTopicsScroll.visibility = View.VISIBLE
+                    chatTopicsRow.removeAllViews()
+
+                    fun addTopicPill(tid: Int, tname: String) {
+                        val isSel = (tid == activeTopicId)
+                        val btn = Button(this).apply {
+                            text = tname
+                            setTextColor(Color.WHITE)
+                            textSize = 11f
+                            isAllCaps = false
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor(if (isSel) "#7C3AED" else "#0B1220"))
+                                cornerRadius = 999f
+                                if (!isSel) setStroke(2, Color.parseColor("#334155"))
+                            }
+                            setPadding(20, 8, 20, 8)
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { setMargins(0, 0, 8, 0) }
+                            setOnClickListener {
+                                openChatRoom(chatId, chatTitle, loadOlder = false, topicId = tid)
+                            }
+                        }
+                        chatTopicsRow.addView(btn)
+                    }
+
+                    addTopicPill(0, "🌐 All Topics")
+                    for (tIdx in 0 until topicsArr.length()) {
+                        val tObj = topicsArr.getJSONObject(tIdx)
+                        addTopicPill(tObj.getInt("id"), "📌 " + tObj.optString("title", "Topic"))
+                    }
+                } else {
+                    chatTopicsScroll.visibility = View.GONE
+                }
+
                 val msgs = res.optJSONArray("messages") ?: JSONArray()
                 if (msgs.length() == 0) {
                     if (!loadOlder) {
                         chatMessagesContainer.addView(TextView(this).apply {
-                            text = "No messages in this chat."
+                            text = "No messages in this view."
                             setTextColor(Color.parseColor("#94A3B8"))
                             setPadding(12, 20, 12, 20)
                         })
@@ -2306,18 +2494,22 @@ class MainActivity : Activity() {
                     oldestLoadedMsgId = firstId
                 }
 
-                val insertIdxStart = 0
                 for (i in 0 until msgs.length()) {
                     val m = msgs.getJSONObject(i)
                     val mid = m.getInt("id")
                     val isOut = m.optBoolean("out", false)
                     val sender = m.optString("sender", "")
+                    val fwdFrom = m.optString("fwd_from", "")
+                    val replyPrev = m.optString("reply_preview", "")
                     val mtime = m.optString("time", "")
                     val mtext = m.optString("text", "")
                     val mtype = m.optString("media_type", "")
                     val fname = m.optString("file_name", "")
                     val szMb = m.optDouble("size_mb", 0.0)
                     val dur = m.optString("duration", "")
+                    val hasThumb = m.optBoolean("has_thumb", false)
+                    val msgLink = m.optString("msg_link", "")
+                    val views = m.optInt("views", 0)
 
                     val bubble = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
@@ -2330,16 +2522,72 @@ class MainActivity : Activity() {
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         )
-                        lp.setMargins(if (isOut) 36 else 0, 0, if (isOut) 0 else 36, 12)
+                        lp.setMargins(if (isOut) 32 else 0, 0, if (isOut) 0 else 32, 12)
                         layoutParams = lp
                     }
 
+                    val viewsStr = if (views > 0) "  •  👁️ $views" else ""
                     bubble.addView(TextView(this).apply {
-                        text = "$sender  •  $mtime  (#$mid)"
+                        text = "$sender  •  $mtime$viewsStr  (#$mid)"
                         setTextColor(Color.parseColor("#93C5FD"))
                         textSize = 11f
                         typeface = Typeface.DEFAULT_BOLD
                     })
+
+                    if (fwdFrom.isNotBlank()) {
+                        bubble.addView(TextView(this).apply {
+                            text = "↪️ Forwarded from $fwdFrom"
+                            setTextColor(Color.parseColor("#A7F3D0"))
+                            textSize = 11f
+                            setPadding(0, 2, 0, 2)
+                        })
+                    }
+
+                    if (replyPrev.isNotBlank()) {
+                        bubble.addView(TextView(this).apply {
+                            text = "┃ $replyPrev"
+                            setTextColor(Color.parseColor("#CBD5E1"))
+                            textSize = 11f
+                            background = cardBg("#0B1220", "#38BDF8")
+                            setPadding(14, 8, 14, 8)
+                            val rlp = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            rlp.setMargins(0, 6, 0, 4)
+                            layoutParams = rlp
+                        })
+                    }
+
+                    // Inline Thumbnail / Photo Preview
+                    if (hasThumb && localStreamPort > 0) {
+                        val thumbImg = ImageView(this).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            background = cardBg("#0B1220", "#334155")
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                360
+                            ).apply { setMargins(0, 8, 0, 6) }
+                            setOnClickListener {
+                                if (mtype == "video") {
+                                    openInAppVideoPlayer(acc, chatId, mid, fname)
+                                } else {
+                                    openFullScreenPhotoViewer(acc, chatId, mid, fname)
+                                }
+                            }
+                        }
+                        bubble.addView(thumbImg)
+                        val tUrl = "http://127.0.0.1:$localStreamPort/thumb?acc_id=${Uri.encode(acc)}&chat_id=${Uri.encode(chatId)}&msg_id=$mid"
+                        executor.execute {
+                            try {
+                                val bmp = URL(tUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                                if (bmp != null) {
+                                    uiHandler.post { thumbImg.setImageBitmap(bmp) }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
 
                     if (mtype.isNotBlank()) {
                         val badgeIcon = when (mtype) {
@@ -2357,7 +2605,7 @@ class MainActivity : Activity() {
                             setTextColor(Color.parseColor("#34D399"))
                             textSize = 13f
                             typeface = Typeface.DEFAULT_BOLD
-                            setPadding(0, 6, 0, 4)
+                            setPadding(0, 4, 0, 4)
                         })
                     }
 
@@ -2391,20 +2639,229 @@ class MainActivity : Activity() {
                         }.apply { textSize = 11f; setPadding(8, 12, 8, 12) })
                     }
 
-                    btnBar.addView(makeSmallBtn("↩️ Reply", "#334155", 0.9f, 0) {
+                    btnBar.addView(makeSmallBtn("↩️ Reply", "#334155", 0.9f, 6) {
                         chatReplyToMsgId = mid
                         chatReplyLabel.text = "↩️ Replying to #$mid ($sender)"
                         chatReplyBar.visibility = View.VISIBLE
                         chatMsgInput.requestFocus()
                     }.apply { textSize = 11f; setPadding(8, 12, 8, 12) })
 
+                    btnBar.addView(makeSmallBtn("⋮", "#1E293B", 0.55f, 0) {
+                        showMessageContextMenu(acc, chatId, mid, isOut, mtext, msgLink)
+                    }.apply { textSize = 12f; setPadding(6, 12, 6, 12) })
+
                     bubble.addView(btnBar)
                     if (loadOlder) {
-                        chatMessagesContainer.addView(bubble, insertIdxStart + i)
+                        chatMessagesContainer.addView(bubble, i)
                     } else {
                         chatMessagesContainer.addView(bubble)
                     }
                 }
+            }
+        }
+    }
+
+    private fun showChatRoomOptionsDialog() {
+        if (activeOpenChatId.isBlank()) return
+        val opts = arrayOf(
+            "🎯 Set as Clone Target Group",
+            "🔇 Mute Notifications",
+            "🔔 Unmute Notifications",
+            "🚪 Leave Channel / Group"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(activeOpenChatTitle)
+            .setItems(opts) { _, which ->
+                when (which) {
+                    0 -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_set_dest_group", activeOpenChatId))
+                            uiHandler.post {
+                                toast(res.optString("msg", "Target set!"))
+                                refreshUiState()
+                            }
+                        }
+                    }
+                    1 -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_chat_msg_action", selectedChatAccId, activeOpenChatId, 0, "mute", ""))
+                            uiHandler.post { toast(res.optString("msg", "Muted")) }
+                        }
+                    }
+                    2 -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_chat_msg_action", selectedChatAccId, activeOpenChatId, 0, "unmute", ""))
+                            uiHandler.post { toast(res.optString("msg", "Unmuted")) }
+                        }
+                    }
+                    3 -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_chat_msg_action", selectedChatAccId, activeOpenChatId, 0, "leave", ""))
+                            uiHandler.post {
+                                toast(res.optString("msg", "Left"))
+                                activeOpenChatId = ""
+                                chatRoomSection.visibility = View.GONE
+                                chatListSection.visibility = View.VISIBLE
+                                loadInAppChatsList()
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showMessageContextMenu(accId: String, chatId: String, msgId: Int, isOut: Boolean, text: String, msgLink: String) {
+        val items = mutableListOf<String>()
+        items.add("↪️ Forward to Another Chat/Group")
+        if (text.isNotBlank()) items.add("📋 Copy Text / Caption")
+        if (msgLink.isNotBlank()) items.add("🔗 Copy Message Link")
+        items.add("📌 Pin Message")
+        if (isOut && text.isNotBlank()) items.add("✏️ Edit Message")
+        items.add("🗑️ Delete Message")
+
+        val arr = items.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Message #$msgId")
+            .setItems(arr) { _, idx ->
+                val chosen = arr[idx]
+                when {
+                    chosen.startsWith("↪️") -> {
+                        if (cachedDialogsList.length() == 0) {
+                            toast("Open chats list once to load forward targets")
+                            return@setItems
+                        }
+                        val titles = Array<CharSequence>(cachedDialogsList.length()) { k ->
+                            cachedDialogsList.getJSONObject(k).optString("title", "Chat")
+                        }
+                        val cids = Array(cachedDialogsList.length()) { k ->
+                            cachedDialogsList.getJSONObject(k).getString("id")
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle("↪️ Forward To:")
+                            .setItems(titles) { _, pickIdx ->
+                                val destCid = cids[pickIdx]
+                                executor.execute {
+                                    val res = safeJson(pyCall("ui_chat_msg_action", accId, chatId, msgId, "forward", destCid))
+                                    uiHandler.post { toast(res.optString("msg", "Forwarded")) }
+                                }
+                            }
+                            .show()
+                    }
+                    chosen.startsWith("📋") -> {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("TGMsgText", text))
+                        toast("📋 Text copied!")
+                    }
+                    chosen.startsWith("🔗") -> {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("TGMsgLink", msgLink))
+                        toast("🔗 Link copied!")
+                    }
+                    chosen.startsWith("📌") -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_chat_msg_action", accId, chatId, msgId, "pin", ""))
+                            uiHandler.post {
+                                toast(res.optString("msg", "Pinned"))
+                                openChatRoom(chatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
+                            }
+                        }
+                    }
+                    chosen.startsWith("✏️") -> {
+                        val editInp = makeInput("Edit message...").apply { setText(text) }
+                        AlertDialog.Builder(this)
+                            .setTitle("✏️ Edit Message")
+                            .setView(editInp)
+                            .setPositiveButton("Save") { _, _ ->
+                                val nt = editInp.text.toString().trim()
+                                executor.execute {
+                                    val res = safeJson(pyCall("ui_chat_msg_action", accId, chatId, msgId, "edit", nt))
+                                    uiHandler.post {
+                                        toast(res.optString("msg", "Edited"))
+                                        openChatRoom(chatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
+                                    }
+                                }
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    chosen.startsWith("🗑️") -> {
+                        executor.execute {
+                            val res = safeJson(pyCall("ui_chat_msg_action", accId, chatId, msgId, "delete", ""))
+                            uiHandler.post {
+                                toast(res.optString("msg", "Deleted"))
+                                openChatRoom(chatId, activeOpenChatTitle, loadOlder = false, topicId = activeTopicId)
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun handlePickedChatAttachment(uri: Uri) {
+        if (activeOpenChatId.isBlank()) return
+        toast("Preparing file...")
+        val acc = selectedChatAccId
+        val cid = activeOpenChatId
+        val ctitle = activeOpenChatTitle
+        val repId = if (chatReplyToMsgId > 0) chatReplyToMsgId else activeTopicId
+        val cap = chatMsgInput.text.toString().trim()
+        chatMsgInput.setText("")
+        chatReplyToMsgId = 0
+        chatReplyBar.visibility = View.GONE
+
+        executor.execute {
+            try {
+                var displayName = "upload_${System.currentTimeMillis()}"
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && cursor.moveToFirst()) {
+                        displayName = cursor.getString(nameIdx) ?: displayName
+                    }
+                }
+                val outDir = File(cacheDir, "chat_uploads").apply { mkdirs() }
+                val tmpFile = File(outDir, displayName)
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(tmpFile).use { out ->
+                        inp.copyTo(out)
+                    }
+                }
+                val res = safeJson(pyCall("ui_chat_send_file", acc, cid, tmpFile.absolutePath, cap, repId))
+                uiHandler.post {
+                    toast(res.optString("msg", "Uploaded!"))
+                    if (res.optBoolean("ok") && activeOpenChatId == cid) {
+                        openChatRoom(cid, ctitle, loadOlder = false, topicId = activeTopicId)
+                    }
+                }
+            } catch (e: Exception) {
+                uiHandler.post { toast("Attachment error: ${e.message}") }
+            }
+        }
+    }
+
+    private fun openFullScreenPhotoViewer(accId: String, chatId: String, msgId: Int, title: String) {
+        if (localStreamPort <= 0) return
+        val fullUrl = "http://127.0.0.1:$localStreamPort/thumb?acc_id=${Uri.encode(accId)}&chat_id=${Uri.encode(chatId)}&msg_id=$msgId&full=1"
+        val iv = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🖼️ $title")
+            .setView(iv)
+            .setPositiveButton("Close", null)
+            .show()
+        executor.execute {
+            try {
+                val bmp = URL(fullUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                if (bmp != null) {
+                    uiHandler.post { iv.setImageBitmap(bmp) }
+                }
+            } catch (_: Throwable) {
             }
         }
     }
