@@ -2,7 +2,7 @@ package com.tgclone.app
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Base64
+import java.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.security.SecureRandom
@@ -63,13 +63,13 @@ class SecureVault(context: Context) {
             System.arraycopy(salt, 0, combined, 0, salt.size)
             System.arraycopy(iv, 0, combined, salt.size, iv.size)
             System.arraycopy(ciphertext, 0, combined, salt.size + iv.size, ciphertext.size)
-            return "OTGRAM_ENC_V1:" + Base64.encodeToString(combined, Base64.NO_WRAP)
+            return "OTGRAM_ENC_V1:" + Base64.getEncoder().encodeToString(combined)
         }
 
         fun decryptBackupWithPassword(encryptedBlob: String, password: String): String {
             val clean = encryptedBlob.trim()
             require(clean.startsWith("OTGRAM_ENC_V1:")) { "Invalid encrypted backup header" }
-            val raw = Base64.decode(clean.removePrefix("OTGRAM_ENC_V1:"), Base64.DEFAULT)
+            val raw = Base64.getMimeDecoder().decode(clean.removePrefix("OTGRAM_ENC_V1:"))
             require(raw.size > 28) { "Corrupted backup payload" }
 
             val salt = raw.copyOfRange(0, 16)

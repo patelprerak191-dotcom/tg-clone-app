@@ -15,7 +15,7 @@ class CoreUnitTest {
         assertEquals(original, decrypted)
     }
 
-    @Test(expected = Exception::class)
+    @Test(expected = javax.crypto.AEADBadTagException::class)
     fun testEncryptedBackupRejectsWrongPassword() {
         val original = """{"schema_version":2}"""
         val encrypted = SecureVault.encryptBackupWithPassword(original, "RightPassword1")
