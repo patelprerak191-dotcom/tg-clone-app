@@ -12,6 +12,10 @@ import android.view.View
 import android.widget.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -30,6 +34,7 @@ class MoreSettingsScreen(
     private lateinit var monitorsContainer: LinearLayout
     private lateinit var logsTv: TextView
     private var lastMonsSig = ""
+    private var adminAccessToken: String? = null
 
     fun build(): View {
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -58,6 +63,7 @@ class MoreSettingsScreen(
             onCheckUpdateNow()
         })
         planCard.addView(pRow)
+        planCard.addView(ThemeSystem.primaryButton(ctx, "Admin Panel", pal.surfaceElevated) { openAdminLogin(root) })
         root.addView(planCard)
 
         // 2. App Preferences: Language (EN/HI/GU), Theme (System/Dark/Light), Wi-Fi Only, Floating Popup, App PIN Lock
@@ -299,6 +305,128 @@ class MoreSettingsScreen(
         root.addView(infoCard)
 
         return root
+    }
+
+
+    private fun openAdminLogin(anchor: View) {
+        val email = ThemeSystem.inputField(ctx, pal, "Admin email", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        val password = ThemeSystem.inputField(ctx, pal, "Password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val box = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; val p = ThemeSystem.dp(ctx, 16); setPadding(p, p, p, p); addView(email); addView(password) }
+        AlertDialog.Builder(ctx).setTitle("Admin Login")
+            .setMessage("Sign in with your authorized Supabase admin account.")
+            .setView(box)
+            .setPositiveButton("Login") { _, _ ->
+                val e = email.text.toString().trim()
+                val p = password.text.toString()
+                if (e.isBlank() || p.isBlank()) { ThemeSystem.showSnack(anchor, "Email and password are required"); return@setPositiveButton }
+                scope.launch {
+                    try {
+                        adminAccessToken = withContext(Dispatchers.IO) { supabasePasswordLogin(e, p) }
+                        ThemeSystem.showSnack(anchor, "Admin login successful")
+                        showAdminDashboard(anchor)
+                    } catch (ex: Exception) { ThemeSystem.showSnack(anchor, "Admin login failed: ${ex.message ?: "Check credentials"}") }
+                }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun supabasePasswordLogin(email: String, password: String): String {
+        val base = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
+        val anon = BuildConfig.SUPABASE_ANON_KEY.trim()
+        if (!base.startsWith("https://") || anon.isBlank()) throw IllegalStateException("Supabase URL / anon key not configured")
+        val conn = (URL("$base/auth/v1/token?grant_type=password").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"; connectTimeout = 15000; readTimeout = 20000; doOutput = true
+            setRequestProperty("apikey", anon); setRequestProperty("Content-Type", "application/json")
+        }
+        try {
+            val payload = JSONObject().put("email", email).put("password", password).toString()
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val json = JSONObject(raw)
+            if (code !in 200..299) throw IllegalStateException(json.optString("msg", json.optString("message", "Supabase sign-in rejected")))
+            return json.optString("access_token").takeIf { it.isNotBlank() } ?: throw IllegalStateException("No access token returned")
+        } finally { conn.disconnect() }
+    }
+
+    private fun adminApi(action: String, payload: JSONObject = JSONObject()): JSONObject {
+        val token = adminAccessToken ?: throw IllegalStateException("Please login again")
+        val base = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
+        val anon = BuildConfig.SUPABASE_ANON_KEY.trim()
+        val conn = (URL("$base/functions/v1/license-api/$action").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"; connectTimeout = 15000; readTimeout = 20000; doOutput = true
+            setRequestProperty("apikey", anon); setRequestProperty("Authorization", "Bearer $token"); setRequestProperty("Content-Type", "application/json")
+        }
+        try {
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val json = JSONObject(raw)
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                if (code == 401 || code == 403) adminAccessToken = null
+                throw IllegalStateException(json.optString("message", "Admin request failed ($code)"))
+            }
+            return json
+        } finally { conn.disconnect() }
+    }
+
+    private fun showAdminDashboard(anchor: View) {
+        val content = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; val p = ThemeSystem.dp(ctx, 12); setPadding(p, p, p, p) }
+        val status = TextView(ctx).apply { text = "Admin session active"; setTextColor(pal.textSecondary) }
+        content.addView(status)
+        val listBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val createRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((hours, label) in listOf(24 to "1 Day", 168 to "7 Days", 720 to "30 Days", 0 to "Lifetime")) {
+            createRow.addView(ThemeSystem.chipButton(ctx, label, pal.primary, Color.WHITE, 1f, 3) {
+                scope.launch {
+                    try {
+                        val result = withContext(Dispatchers.IO) { adminApi("admin-create", JSONObject().put("duration_hours", hours).put("label", label)) }
+                        status.text = "Created: " + (result.optJSONObject("data")?.optString("token") ?: result.optString("message"))
+                        loadAdminLicenses(listBox, status)
+                    } catch (ex: Exception) { status.text = "Error: ${ex.message}" }
+                }
+            })
+        }
+        content.addView(createRow)
+        content.addView(ThemeSystem.chipButton(ctx, "Refresh Licenses", pal.surfaceElevated, pal.textPrimary, 1f, 0) { loadAdminLicenses(listBox, status) })
+        content.addView(listBox)
+        content.addView(ThemeSystem.chipButton(ctx, "Logout", pal.danger, Color.WHITE, 1f, 0) { adminAccessToken = null; status.text = "Logged out" })
+        val scroll = ScrollView(ctx).apply { addView(content) }
+        AlertDialog.Builder(ctx).setTitle("oT gram Admin Panel").setView(scroll).setPositiveButton("Close", null).show()
+        loadAdminLicenses(listBox, status)
+    }
+
+    private fun loadAdminLicenses(listBox: LinearLayout, status: TextView) {
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { adminApi("admin-list") }
+                val items = result.optJSONArray("data") ?: JSONArray()
+                listBox.removeAllViews()
+                if (items.length() == 0) listBox.addView(TextView(ctx).apply { text = "No licenses found"; setTextColor(pal.textSecondary) })
+                for (i in 0 until items.length()) {
+                    val item = items.getJSONObject(i)
+                    val token = item.optString("token")
+                    val revoked = item.optBoolean("is_revoked")
+                    val row = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; val p = ThemeSystem.dp(ctx, 9); setPadding(p, p, p, p); setBackground(ThemeSystem.roundedBg(pal.bg, 10, pal.stroke, ctx)) }
+                    row.addView(TextView(ctx).apply {
+                        text = "$token • ${item.optString("label")}\nDevice: ${item.optString("device_name", "Not linked")}\nExpires: ${item.optString("expires_at", "Not activated / Lifetime")}\nStatus: ${if (revoked) "Revoked" else "Active"}"
+                        setTextColor(pal.textPrimary)
+                    })
+                    val actions = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                    val ops = listOf("reset_device" to "Reset Device", (if (revoked) "unrevoke" else "revoke") to (if (revoked) "Unrevoke" else "Revoke"))
+                    for ((op, label) in ops) actions.addView(ThemeSystem.chipButton(ctx, label, pal.surfaceElevated, pal.textPrimary, 1f, 3) {
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { adminApi("admin-manage", JSONObject().put("token", token).put("op", op)) }
+                                status.text = "$token updated"
+                                loadAdminLicenses(listBox, status)
+                            } catch (ex: Exception) { status.text = "Error: ${ex.message}" }
+                        }
+                    })
+                    row.addView(actions); listBox.addView(row)
+                }
+                status.text = "Loaded ${items.length()} licenses"
+            } catch (ex: Exception) { status.text = "Error: ${ex.message}" }
+        }
     }
 
     fun bind(snap: UiStateSnapshot) {
