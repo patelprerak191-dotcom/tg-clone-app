@@ -49,36 +49,36 @@ object ThemeSystem {
         return if (dark) {
             AppPalette(
                 isDark = true,
-                bg = Color.parseColor("#0B1120"),
-                surface = Color.parseColor("#162032"),
-                surfaceElevated = Color.parseColor("#1E293B"),
-                stroke = Color.parseColor("#2B3B55"),
+                bg = Color.parseColor("#0A1020"),
+                surface = Color.parseColor("#121D30"),
+                surfaceElevated = Color.parseColor("#1B2A42"),
+                stroke = Color.parseColor("#2A3B56"),
                 textPrimary = Color.parseColor("#F8FAFC"),
                 textSecondary = Color.parseColor("#94A3B8"),
-                primary = Color.parseColor("#2563EB"),
-                accent = Color.parseColor("#0D9488"),
+                primary = Color.parseColor("#3B82F6"),
+                accent = Color.parseColor("#14B8A6"),
                 success = Color.parseColor("#10B981"),
                 warning = Color.parseColor("#D97706"),
                 danger = Color.parseColor("#DC2626"),
-                bubbleIn = Color.parseColor("#162032"),
-                bubbleOut = Color.parseColor("#1E3A5F")
+                bubbleIn = Color.parseColor("#121D30"),
+                bubbleOut = Color.parseColor("#203B63")
             )
         } else {
             AppPalette(
                 isDark = false,
-                bg = Color.parseColor("#F1F5F9"),
+                bg = Color.parseColor("#F5F7FB"),
                 surface = Color.parseColor("#FFFFFF"),
-                surfaceElevated = Color.parseColor("#E2E8F0"),
-                stroke = Color.parseColor("#CBD5E1"),
+                surfaceElevated = Color.parseColor("#EDF2F8"),
+                stroke = Color.parseColor("#DCE4EF"),
                 textPrimary = Color.parseColor("#0F172A"),
-                textSecondary = Color.parseColor("#475569"),
-                primary = Color.parseColor("#1D4ED8"),
-                accent = Color.parseColor("#0F766E"),
+                textSecondary = Color.parseColor("#64748B"),
+                primary = Color.parseColor("#2563EB"),
+                accent = Color.parseColor("#0D9488"),
                 success = Color.parseColor("#059669"),
                 warning = Color.parseColor("#B45309"),
                 danger = Color.parseColor("#B91C1C"),
                 bubbleIn = Color.parseColor("#FFFFFF"),
-                bubbleOut = Color.parseColor("#DBEAFE")
+                bubbleOut = Color.parseColor("#E1EDFF")
             )
         }
     }
