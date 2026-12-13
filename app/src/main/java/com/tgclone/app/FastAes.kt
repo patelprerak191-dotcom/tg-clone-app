@@ -1,88 +1,57 @@
 package com.tgclone.app
 
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
 object FastAes {
-    private val random = SecureRandom()
-    private val cipherLocal = object : ThreadLocal<Cipher>() {
-        override fun initialValue(): Cipher = Cipher.getInstance("AES/ECB/NoPadding")
-    }
-
     @JvmStatic
     fun encryptIge(plainText: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
-        if (plainText.isEmpty()) return ByteArray(0)
-        val rem = plainText.size % 16
-        val input = if (rem != 0) {
-            val pad = 16 - rem
-            val padded = ByteArray(plainText.size + pad)
-            System.arraycopy(plainText, 0, padded, 0, plainText.size)
-            val rnd = ByteArray(pad)
-            random.nextBytes(rnd)
-            System.arraycopy(rnd, 0, padded, plainText.size, pad)
-            padded
-        } else {
-            plainText
-        }
-
-        val cipher = cipherLocal.get() ?: Cipher.getInstance("AES/ECB/NoPadding")
+        val blockSize = 16
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
-
-        val out = ByteArray(input.size)
-        val iv1 = ByteArray(16)
-        val iv2 = ByteArray(16)
-        System.arraycopy(iv, 0, iv1, 0, 16)
-        System.arraycopy(iv, 16, iv2, 0, 16)
-
-        val x = ByteArray(16)
-        val y = ByteArray(16)
-
+        val iv1 = iv.copyOfRange(0, blockSize)
+        val iv2 = iv.copyOfRange(blockSize, blockSize * 2)
+        val out = ByteArray(plainText.size)
         var offset = 0
-        while (offset + 16 <= input.size) {
-            for (j in 0 until 16) {
-                x[j] = (input[offset + j].toInt() xor iv1[j].toInt()).toByte()
+        val xored = ByteArray(blockSize)
+        while (offset < plainText.size) {
+            for (i in 0 until blockSize) {
+                xored[i] = (plainText[offset + i].toInt() xor iv1[i].toInt()).toByte()
             }
-            cipher.update(x, 0, 16, y, 0)
-            for (j in 0 until 16) {
-                val c = (y[j].toInt() xor iv2[j].toInt()).toByte()
-                out[offset + j] = c
-                iv2[j] = input[offset + j]
-                iv1[j] = c
+            val enc = cipher.doFinal(xored)
+            for (i in 0 until blockSize) {
+                val c = (enc[i].toInt() xor iv2[i].toInt()).toByte()
+                out[offset + i] = c
+                iv1[i] = c
+                iv2[i] = plainText[offset + i]
             }
-            offset += 16
+            offset += blockSize
         }
         return out
     }
 
     @JvmStatic
     fun decryptIge(cipherText: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
-        if (cipherText.isEmpty()) return ByteArray(0)
-        val cipher = cipherLocal.get() ?: Cipher.getInstance("AES/ECB/NoPadding")
+        val blockSize = 16
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
-
+        val iv1 = iv.copyOfRange(0, blockSize)
+        val iv2 = iv.copyOfRange(blockSize, blockSize * 2)
         val out = ByteArray(cipherText.size)
-        val iv1 = ByteArray(16)
-        val iv2 = ByteArray(16)
-        System.arraycopy(iv, 0, iv1, 0, 16)
-        System.arraycopy(iv, 16, iv2, 0, 16)
-
-        val x = ByteArray(16)
-        val y = ByteArray(16)
-
         var offset = 0
-        while (offset + 16 <= cipherText.size) {
-            for (j in 0 until 16) {
-                x[j] = (cipherText[offset + j].toInt() xor iv2[j].toInt()).toByte()
+        val xored = ByteArray(blockSize)
+        while (offset < cipherText.size) {
+            for (i in 0 until blockSize) {
+                xored[i] = (cipherText[offset + i].toInt() xor iv2[i].toInt()).toByte()
             }
-            cipher.update(x, 0, 16, y, 0)
-            for (j in 0 until 16) {
-                val p = (y[j].toInt() xor iv1[j].toInt()).toByte()
-                out[offset + j] = p
-                iv1[j] = cipherText[offset + j]
-                iv2[j] = p
+            val dec = cipher.doFinal(xored)
+            for (i in 0 until blockSize) {
+                val p = (dec[i].toInt() xor iv1[i].toInt()).toByte()
+                out[offset + i] = p
+                iv1[i] = cipherText[offset + i]
+                iv2[i] = p
             }
-            offset += 16
+            offset += blockSize
         }
         return out
     }

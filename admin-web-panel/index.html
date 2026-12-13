@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>oT gram — Owner License Admin Panel</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0B1120; color: #F8FAFC; margin: 0; padding: 20px; }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    .card { background: #162032; border: 1px solid #26354D; border-radius: 16px; padding: 20px; margin-bottom: 18px; }
+    h1 { margin: 0 0 6px; font-size: 22px; color: #38BDF8; }
+    input { width: 100%; box-sizing: border-box; padding: 12px; margin: 8px 0; border-radius: 10px; border: 1px solid #334155; background: #0B1220; color: #fff; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+    button { padding: 10px 16px; border: none; border-radius: 10px; font-weight: 700; cursor: pointer; color: #fff; background: #2563EB; }
+    button.green { background: #059669; }
+    button.amber { background: #D97706; }
+    button.red { background: #DC2626; }
+    button.purple { background: #7C3AED; }
+    .tok-item { background: #0B1220; border: 1px solid #334155; border-radius: 12px; padding: 14px; margin-top: 10px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 700; background: #1E293B; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>oT gram — Owner License Admin</h1>
+      <p style="color:#94A3B8;font-size:13px;">External Admin Panel (Zero admin secrets inside user APK)</p>
+      <input id="apiUrl" placeholder="Edge Function Base URL (e.g. https://xxxx.supabase.co/functions/v1/license-api)" />
+      <input id="adminSecret" type="password" placeholder="Admin API Secret (Server ADMIN_API_SECRET)" />
+      <button class="green" onclick="loadTokens()">Connect & Load Licenses</button>
+    </div>
+
+    <div class="card">
+      <strong>Generate New User Token</strong>
+      <div class="row">
+        <button onclick="createToken(24, '1 Day')">+ 1 Day</button>
+        <button onclick="createToken(168, '7 Days')">+ 7 Days</button>
+        <button class="green" onclick="createToken(720, '30 Days')">+ 30 Days</button>
+        <button class="purple" onclick="createToken(0, 'Lifetime')">+ Lifetime</button>
+      </div>
+      <p id="statusMsg" style="color:#34D399;font-size:13px;"></p>
+    </div>
+
+    <div class="card">
+      <strong>All Licenses & Device Locks</strong>
+      <div id="listBox" style="margin-top:10px;color:#94A3B8;">Enter Edge Function URL and Admin Secret above.</div>
+    </div>
+  </div>
+
+  <script>
+    const savedUrl = localStorage.getItem("otg_admin_url");
+    if (savedUrl) document.getElementById("apiUrl").value = savedUrl;
+
+    async function callApi(endpoint, payload = {}) {
+      const base = document.getElementById("apiUrl").value.trim().replace(/\/+$/, "");
+      const sec = document.getElementById("adminSecret").value.trim();
+      localStorage.setItem("otg_admin_url", base);
+      const res = await fetch(`${base}/${endpoint}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${sec}`
+        },
+        body: JSON.stringify(payload)
+      });
+      return await res.json();
+    }
+
+    async function createToken(hours, label) {
+      const out = document.getElementById("statusMsg");
+      out.textContent = "Generating...";
+      const res = await callApi("admin-create", { duration_hours: hours, label });
+      out.textContent = res.message || JSON.stringify(res);
+      if (res.ok && res.data?.token) {
+        navigator.clipboard?.writeText(res.data.token);
+        loadTokens();
+      }
+    }
+
+    async function manage(token, op) {
+      const res = await callApi("admin-manage", { token, op });
+      document.getElementById("statusMsg").textContent = res.message || "Updated";
+      loadTokens();
+    }
+
+    async function loadTokens() {
+      const box = document.getElementById("listBox");
+      box.textContent = "Loading...";
+      const res = await callApi("admin-list", {});
+      if (!res.ok) {
+        box.textContent = res.message || "Unauthorized";
+        return;
+      }
+      const items = res.data || [];
+      if (!items.length) {
+        box.textContent = "No tokens yet.";
+        return;
+      }
+      box.innerHTML = items.map(it => {
+        const st = it.is_revoked ? "Revoked" : (it.device_id ? `Locked (${it.device_name || it.device_id})` : "Unused");
+        const reqTag = it.reset_requested ? '<span class="badge" style="background:#D97706;">Reset Requested</span>' : '';
+        return `
+          <div class="tok-item">
+            <div><strong>${it.token}</strong> <span class="badge">${it.label || ''}</span> ${reqTag}</div>
+            <div style="color:#94A3B8;font-size:13px;margin:4px 0;">Status: ${st} | Expires: ${it.expires_at || 'Lifetime'}</div>
+            <div class="row">
+              <button onclick="navigator.clipboard?.writeText('${it.token}')">Copy</button>
+              <button class="amber" onclick="manage('${it.token}', 'reset_device')">Reset Device</button>
+              <button class="red" onclick="manage('${it.token}', '${it.is_revoked ? 'unrevoke' : 'revoke'}')">${it.is_revoked ? 'Unblock' : 'Revoke'}</button>
+              <button style="background:#475569" onclick="manage('${it.token}', 'delete')">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  </script>
+</body>
+</html>

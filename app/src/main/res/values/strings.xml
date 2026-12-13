@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">oT gram</string>
+    <string name="tile_quick_paste">oT gram Stream</string>
+    <string name="tab_clone">Clone</string>
+    <string name="tab_chats">Chats</string>
+    <string name="tab_accounts">Accounts</string>
+    <string name="tab_bots">Bots</string>
+    <string name="tab_more">More</string>
+    <string name="onboarding_title_1">Welcome to oT gram</string>
+    <string name="onboarding_desc_1">Fast Telegram client, zero-storage RAM transfer engine, and 24/7 channel sync.</string>
+    <string name="onboarding_title_2">Activate Device License</string>
+    <string name="onboarding_desc_2">Enter your subscription key. Includes 48-hour offline grace protection.</string>
+    <string name="onboarding_title_3">Connect Telegram Account</string>
+    <string name="onboarding_desc_3">Login securely with your phone number and OTP. Sessions stay encrypted on your phone.</string>
+    <string name="onboarding_title_4">Choose Destination</string>
+    <string name="onboarding_desc_4">Pick a target group or let oT gram auto-create organized channels for you.</string>
+    <string name="privacy_policy_text">Privacy Policy:\n1. Your Telegram session strings and bot tokens remain encrypted locally on your device using Android Keystore.\n2. Only your license key, hardware device ID, and device model are sent to our license server for activation.\n3. No Telegram messages or media are ever sent to our servers.</string>
+    <string name="terms_text">Terms of Use:\n1. Use oT gram responsibly and comply with Telegram Terms of Service and copyright laws.\n2. Respect channel content protection settings (noforwards) and creator rights.</string>
+</resources>

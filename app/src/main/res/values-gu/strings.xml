@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">oT gram</string>
+    <string name="tile_quick_paste">oT gram સ્ટ્રીમ</string>
+    <string name="tab_clone">ક્લોન</string>
+    <string name="tab_chats">ચેટ્સ</string>
+    <string name="tab_accounts">એકાઉન્ટ્સ</string>
+    <string name="tab_bots">બોટ્સ</string>
+    <string name="tab_more">સેટિંગ્સ</string>
+    <string name="onboarding_title_1">oT gram માં સ્વાગત છે</string>
+    <string name="onboarding_desc_1">ઝડપી ટેલિગ્રામ ક્લાયન્ટ, ઝીરો-સ્ટોરેજ RAM ટ્રાન્સફર એન્જિન અને 24/7 લાઇવ સિંક.</string>
+    <string name="onboarding_title_2">ડિવાઇસ લાઇસન્સ એક્ટિવેટ કરો</string>
+    <string name="onboarding_desc_2">તમારી લાઇસન્સ કી દાખલ કરો. 48 કલાકના ઓફલાઇન ગ્રેસ સપોર્ટ સાથે.</string>
+    <string name="onboarding_title_3">ટેલિગ્રામ એકાઉન્ટ જોડો</string>
+    <string name="onboarding_desc_3">ફોન નંબર અને OTP વડે સુરક્ષિત લોગિન કરો. સેશન તમારા ફોનમાં એન્ક્રિપ્ટેડ રહે છે.</string>
+    <string name="onboarding_title_4">ટાર્ગેટ ગ્રુપ પસંદ કરો</string>
+    <string name="onboarding_desc_4">અપલોડ માટે ગ્રુપ પસંદ કરો અથવા નવી ચેનલ ઓટો-ક્રિએટ થવા દો.</string>
+    <string name="privacy_policy_text">પ્રાઇવસી પોલિસી:\n1. તમારા ટેલિગ્રામ સેશન અને બોટ ટોકન Android Keystore વડે એન્ક્રિપ્ટ થઈને ફક્ત તમારા ફોનમાં જ રહે છે.\n2. લાઇસન્સ ચકાસણી માટે ફક્ત લાઇસન્સ કી અને ડિવાઇસ ID સર્વર પર જાય છે.\n3. તમારા મેસેજ કે મીડિયા અમારા સર્વર પર ક્યારેય મોકલવામાં આવતા નથી.</string>
+    <string name="terms_text">ઉપયોગની શરતો:\n1. ટેલિગ્રામની નીતિઓ અને કોપીરાઇટ નિયમો મુજબ જ એપનો ઉપયોગ કરો.\n2. ચેનલના કન્ટેન્ટ પ્રોટેક્શન નિયમોનું સન્માન કરો.</string>
+</resources>

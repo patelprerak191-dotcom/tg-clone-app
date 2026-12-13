@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">oT gram</string>
+    <string name="tile_quick_paste">oT gram स्ट्रीम</string>
+    <string name="tab_clone">क्लोन</string>
+    <string name="tab_chats">चैट्स</string>
+    <string name="tab_accounts">अकाउंट्स</string>
+    <string name="tab_bots">बॉट्स</string>
+    <string name="tab_more">सेटिंग्स</string>
+    <string name="onboarding_title_1">oT gram में स्वागत है</string>
+    <string name="onboarding_desc_1">तेज़ टेलीग्राम क्लाइंट, ज़ीरो-स्टोरेज RAM ट्रांसफर इंजन और 24/7 लाइव सिंक।</string>
+    <string name="onboarding_title_2">डिवाइस लाइसेंस एक्टिवेट करें</string>
+    <string name="onboarding_desc_2">अपना लाइसेंस टोकन डालें। इसमें 48 घंटे का ऑफलाइन ग्रेस सपोर्ट शामिल है।</string>
+    <string name="onboarding_title_3">टेलीग्राम अकाउंट जोड़ें</string>
+    <string name="onboarding_desc_3">अपने फ़ोन नंबर और OTP से सुरक्षित लॉगिन करें। सेशन आपके फ़ोन में एन्क्रिप्टेड रहता है।</string>
+    <string name="onboarding_title_4">टारगेट ग्रुप चुनें</string>
+    <string name="onboarding_desc_4">अपलोड के लिए ग्रुप चुनें या नया चैनल ऑटो-क्रिएट होने दें।</string>
+    <string name="privacy_policy_text">गोपनीयता नीति (Privacy Policy):\n1. आपके टेलीग्राम सेशन और बॉट टोकन Android Keystore से एन्क्रिप्ट होकर केवल आपके फ़ोन में रहते हैं।\n2. लाइसेंस वेरिफिकेशन के लिए केवल लाइसेंस की और डिवाइस ID सर्वर पर जाती है।\n3. आपके मैसेज या मीडिया हमारे सर्वर पर कभी नहीं भेजे जाते।</string>
+    <string name="terms_text">उपयोग की शर्तें (Terms):\n1. कृपया ऐप का उपयोग टेलीग्राम की नीतियों और कॉपीराइट नियमों के अनुसार करें।\n2. चैनल की कंटेंट सुरक्षा (Protect Content) सेटिंग्स का सम्मान करें।</string>
+</resources>

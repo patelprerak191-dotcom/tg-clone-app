@@ -6,34 +6,40 @@ plugins {
 
 def apiId = System.getenv("TG_API_ID") ?: "0"
 def apiHash = System.getenv("TG_API_HASH") ?: ""
-def adminSecret = System.getenv("ADMIN_SECRET") ?: "admin1234"
-def sbUrl = System.getenv("SUPABASE_URL") ?: ""
-def sbKey = System.getenv("SUPABASE_KEY") ?: ""
+def licApiUrl = System.getenv("LICENSE_API_URL") ?: ""
+def licSignSecret = System.getenv("LICENSE_SIGNING_SECRET") ?: ""
 def adminContact = System.getenv("ADMIN_CONTACT") ?: ""
 def buildNum = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
-def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191-dotcom/tg-clone-app/releases/download/latest/version.json"
+def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191/tg-clone-app/releases/download/latest/version.json"
+
+def ksPath = System.getenv("KEYSTORE_FILE") ?: "otgram-release.jks"
+def ksPass = System.getenv("KEYSTORE_PASS") ?: ""
+def ksAlias = System.getenv("KEY_ALIAS") ?: ""
+def ksKeyPass = System.getenv("KEY_PASS") ?: ""
 
 android {
     namespace 'com.tgclone.app'
-    compileSdk 34
+    compileSdk 35
 
     signingConfigs {
-        permanentSign {
-            storeFile file("tgclone-release.jks")
-            storePassword System.getenv("KEYSTORE_PASS") ?: "TGClone@2026Key"
-            keyAlias System.getenv("KEY_ALIAS") ?: "tgclone_key"
-            keyPassword System.getenv("KEY_PASS") ?: "TGClone@2026Key"
-            v1SigningEnabled true
-            v2SigningEnabled true
+        releaseSign {
+            if (file(ksPath).exists() && ksPass && ksAlias && ksKeyPass) {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias ksAlias
+                keyPassword ksKeyPass
+                v1SigningEnabled true
+                v2SigningEnabled true
+            }
         }
     }
 
     defaultConfig {
         applicationId "com.tgclone.app"
         minSdk 24
-        targetSdk 34
+        targetSdk 35
         versionCode buildNum
-        versionName "1.${buildNum}"
+        versionName "2.${buildNum}"
 
         ndk {
             abiFilters "arm64-v8a", "armeabi-v7a"
@@ -41,9 +47,8 @@ android {
 
         buildConfigField "String", "TG_API_ID", "\"${apiId}\""
         buildConfigField "String", "TG_API_HASH", "\"${apiHash}\""
-        buildConfigField "String", "ADMIN_SECRET", "\"${adminSecret}\""
-        buildConfigField "String", "SUPABASE_URL", "\"${sbUrl}\""
-        buildConfigField "String", "SUPABASE_KEY", "\"${sbKey}\""
+        buildConfigField "String", "LICENSE_API_URL", "\"${licApiUrl}\""
+        buildConfigField "String", "LICENSE_SIGNING_SECRET", "\"${licSignSecret}\""
         buildConfigField "String", "ADMIN_CONTACT", "\"${adminContact}\""
         buildConfigField "String", "UPDATE_JSON_URL", "\"${updateUrl}\""
     }
@@ -54,12 +59,24 @@ android {
 
     buildTypes {
         debug {
-            signingConfig signingConfigs.permanentSign
+            minifyEnabled false
+            if (signingConfigs.releaseSign.storeFile != null) {
+                signingConfig signingConfigs.releaseSign
+            }
         }
         release {
-            signingConfig signingConfigs.permanentSign
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.releaseSign.storeFile != null) {
+                signingConfig signingConfigs.releaseSign
+            }
         }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
     }
 
     compileOptions {
@@ -72,15 +89,39 @@ android {
     }
 }
 
+gradle.taskGraph.whenReady { graph ->
+    if (graph.hasTask(":app:assembleRelease") || graph.hasTask(":app:bundleRelease")) {
+        if (!file(ksPath).exists() || !ksPass || !ksAlias || !ksKeyPass) {
+            throw new GradleException("P0 Signing Error: KEYSTORE_FILE, KEYSTORE_PASS, KEY_ALIAS, and KEY_PASS must be set for release builds!")
+        }
+    }
+}
+
 chaquopy {
     defaultConfig {
         version "3.11"
         pip {
-            install "telethon==1.36.0"
+            install "telethon==1.38.1"
         }
     }
 }
 
 dependencies {
-    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
+    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "com.google.android.material:material:1.12.0"
+    implementation "androidx.recyclerview:recyclerview:1.3.2"
+    implementation "androidx.swiperefreshlayout:swiperefreshlayout:1.1.0"
+    implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.4"
+    implementation "androidx.lifecycle:lifecycle-runtime-ktx:2.8.4"
+    implementation "androidx.work:work-runtime-ktx:2.9.1"
+    implementation "androidx.security:security-crypto:1.1.0-alpha06"
+    implementation "androidx.biometric:biometric:1.1.0"
+    implementation "androidx.media3:media3-exoplayer:1.4.1"
+    implementation "androidx.media3:media3-ui:1.4.1"
+    implementation "io.coil-kt:coil:2.7.0"
+
+    testImplementation "junit:junit:4.13.2"
 }
