@@ -11,6 +11,8 @@ def licSignSecret = System.getenv("LICENSE_SIGNING_SECRET") ?: ""
 def adminContact = System.getenv("ADMIN_CONTACT") ?: ""
 def buildNum = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
 def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191-dotcom/tg-clone-app/releases/download/latest/version.json"
+def supabaseUrl = System.getenv("SUPABASE_URL") ?: ""
+def supabaseAnonKey = System.getenv("SUPABASE_ANON_KEY") ?: ""
 
 def ksPath = System.getenv("KEYSTORE_FILE") ?: "otgram-release.jks"
 def ksPass = System.getenv("KEYSTORE_PASS") ?: ""
@@ -51,6 +53,8 @@ android {
         buildConfigField "String", "LICENSE_SIGNING_SECRET", "\"${licSignSecret}\""
         buildConfigField "String", "ADMIN_CONTACT", "\"${adminContact}\""
         buildConfigField "String", "UPDATE_JSON_URL", "\"${updateUrl}\""
+        buildConfigField "String", "SUPABASE_URL", "\"${supabaseUrl}\""
+        buildConfigField "String", "SUPABASE_ANON_KEY", "\"${supabaseAnonKey}\""
     }
 
     buildFeatures {
