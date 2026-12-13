@@ -10,7 +10,7 @@ def licApiUrl = System.getenv("LICENSE_API_URL") ?: ""
 def licSignSecret = System.getenv("LICENSE_SIGNING_SECRET") ?: ""
 def adminContact = System.getenv("ADMIN_CONTACT") ?: ""
 def buildNum = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
-def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191/tg-clone-app/releases/download/latest/version.json"
+def updateUrl = System.getenv("UPDATE_JSON_URL") ?: "https://github.com/patelprerak191-dotcom/tg-clone-app/releases/download/latest/version.json"
 
 def ksPath = System.getenv("KEYSTORE_FILE") ?: "otgram-release.jks"
 def ksPass = System.getenv("KEYSTORE_PASS") ?: ""
