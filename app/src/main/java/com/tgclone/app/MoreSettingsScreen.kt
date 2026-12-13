@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.text.InputType
 import android.util.TypedValue
+import android.view.View
 import android.widget.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
