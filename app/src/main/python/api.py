@@ -130,7 +130,8 @@ class OTGramEngine:
             self.set_progress,
         )
         self.session_mgr.on_incoming_msg_cb = self.monitor_engine.on_incoming_message
-        self._patch_fast_aes()
+        # Temporarily disabled: diagnose Telegram account connection crashes in the custom AES-IGE patch.
+        # self._patch_fast_aes()
 
         def _bg_loop():
             self.loop = asyncio.new_event_loop()
