@@ -1,7 +1,7 @@
 // Supabase Edge Function: supabase/functions/license-api/index.ts
 // Deploy with: supabase functions deploy license-api --no-verify-jwt
 // Required Secrets:
-//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, LICENSE_SIGNING_SECRET, ADMIN_API_SECRET
+//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY, LICENSE_SIGNING_SECRET, ADMIN_EMAIL
 
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
@@ -48,7 +48,8 @@ serve(async (req) => {
   const sbUrl = Deno.env.get("SUPABASE_URL") ?? "";
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   const signingSecret = Deno.env.get("LICENSE_SIGNING_SECRET") ?? "";
-  const adminSecret = Deno.env.get("ADMIN_API_SECRET") ?? "";
+  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+  const adminEmail = (Deno.env.get("ADMIN_EMAIL") ?? "").trim().toLowerCase();
 
   if (!sbUrl || !serviceKey || !signingSecret) {
     return jsonResp({ ok: false, code: "SERVER_MISCONFIG", message: "Server secrets not configured" }, 500);
@@ -236,8 +237,14 @@ serve(async (req) => {
   if (action.startsWith("admin-")) {
     const authHdr = req.headers.get("authorization") || "";
     const bearer = authHdr.replace(/^Bearer\s+/i, "").trim();
-    if (!adminSecret || bearer !== adminSecret) {
-      return jsonResp({ ok: false, code: "UNAUTHORIZED", message: "Invalid admin credentials" }, 401);
+    if (!bearer || !anonKey || !adminEmail) {
+      return jsonResp({ ok: false, code: "ADMIN_AUTH_NOT_CONFIGURED", message: "Admin authentication is not configured" }, 503);
+    }
+    const authClient = createClient(sbUrl, anonKey, { auth: { persistSession: false, autoRefreshToken: false } });
+    const { data: authData, error: authError } = await authClient.auth.getUser(bearer);
+    const signedInEmail = (authData.user?.email ?? "").trim().toLowerCase();
+    if (authError || !authData.user || signedInEmail !== adminEmail) {
+      return jsonResp({ ok: false, code: "UNAUTHORIZED", message: "This Supabase account is not authorized as app admin" }, 403);
     }
 
     if (action === "admin-create") {
