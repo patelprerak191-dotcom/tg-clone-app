@@ -93,8 +93,8 @@ jobs:
           EOF
           cat release_out/version.json
 
-      - name: Publish Release (Only on v* Tag or Manual Dispatch)
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true')
+      - name: Publish Release (Version Tag, Manual Dispatch, or Explicit [release] Commit)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
