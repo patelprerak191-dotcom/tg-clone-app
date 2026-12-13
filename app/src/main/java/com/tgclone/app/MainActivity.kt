@@ -813,7 +813,11 @@ class MainActivity : Activity() {
             setPadding(4, 0, 4, 14)
         }
         val logoView = ImageView(this).apply {
-            setImageResource(R.drawable.app_logo_badge)
+            try {
+                setImageDrawable(packageManager.getApplicationIcon(packageName))
+            } catch (_: Throwable) {
+                setImageResource(android.R.drawable.sym_def_app_icon)
+            }
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = LinearLayout.LayoutParams(92, 92).apply {
                 setMargins(0, 0, 18, 0)
