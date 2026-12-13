@@ -3335,6 +3335,14 @@ def ui_admin_manage_token(secret_str, token_str, action):
 
 
 # ---------------- IN-APP TELEGRAM CHATS BROWSER & LOCAL LOOPBACK STREAMER ----------------
+from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
+from telethon.tl.functions.messages import UpdatePinnedMessageRequest
+from telethon.tl.functions.account import UpdateNotifySettingsRequest
+from telethon.tl.types import InputPeerNotifySettings
+
+thumb_bytes_cache = {}   # (acc_id, chat_id, msg_id) -> bytes
+
+
 async def get_browser_client(acc_id=""):
     target_id = str(acc_id or "").strip()
     active_id = str(db.get("active_account_id") or "").strip()
@@ -3417,22 +3425,59 @@ async def _handle_stream_http_client(reader, writer):
                 headers[k.strip().lower()] = v.strip()
 
         parsed = urllib.parse.urlparse(raw_target)
-        if parsed.path != "/stream":
-            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
-
         qs = urllib.parse.parse_qs(parsed.query)
         acc_id = (qs.get("acc_id") or [""])[0]
-        chat_id_s = (qs.get("chat_id") or ["0"])[0]
-        msg_id_s = (qs.get("msg_id") or ["0"])[0]
-
-        chat_id = int(chat_id_s)
-        msg_id = int(msg_id_s)
+        chat_id = int((qs.get("chat_id") or ["0"])[0])
+        msg_id = int((qs.get("msg_id") or ["0"])[0])
+        full_img = (qs.get("full") or ["0"])[0] == "1"
 
         cli, resolved_acc = await get_browser_client(acc_id)
         if not cli:
             writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        # Endpoint 1: Photo / Video Thumbnail Preview in RAM
+        if parsed.path == "/thumb":
+            tkey = (resolved_acc, chat_id, msg_id, full_img)
+            img_data = thumb_bytes_cache.get(tkey)
+            if img_data is None:
+                msg = await cli.get_messages(chat_id, ids=msg_id)
+                if not msg:
+                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    return
+                buf = io.BytesIO()
+                if msg.photo and full_img:
+                    await cli.download_media(msg, file=buf)
+                else:
+                    await cli.download_media(msg, thumb=-1, file=buf)
+                img_data = buf.getvalue()
+                if img_data:
+                    if len(thumb_bytes_cache) > 150:
+                        thumb_bytes_cache.pop(next(iter(thumb_bytes_cache)))
+                    thumb_bytes_cache[tkey] = img_data
+
+            if not img_data:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+
+            resp_hdr = (
+                f"HTTP/1.1 200 OK\r\n"
+                f"Content-Type: image/jpeg\r\n"
+                f"Content-Length: {len(img_data)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8")
+            writer.write(resp_hdr)
+            if method != "HEAD":
+                writer.write(img_data)
+            await writer.drain()
+            return
+
+        # Endpoint 2: HTTP Range Video Streamer (for online playback & seeking)
+        if parsed.path != "/stream":
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
 
@@ -3445,7 +3490,7 @@ async def _handle_stream_http_client(reader, writer):
                 await writer.drain()
                 return
             doc = msg.document
-            if len(stream_doc_cache) > 60:
+            if len(stream_doc_cache) > 80:
                 stream_doc_cache.pop(next(iter(stream_doc_cache)))
             stream_doc_cache[cache_key] = doc
 
@@ -3545,76 +3590,144 @@ async def start_local_stream_server():
         add_log(f"⚠️ Local player server warn: {e}")
 
 
+def _classify_entity_dialog(ent, is_chan_flag=False, is_grp_flag=False):
+    is_forum = bool(getattr(ent, "forum", False))
+    if getattr(ent, "broadcast", False) or (is_chan_flag and not is_grp_flag and not getattr(ent, "megagroup", False)):
+        return "channel", is_forum
+    if getattr(ent, "megagroup", False) or is_grp_flag or hasattr(ent, "participants_count"):
+        return "group", is_forum
+    return "private", False
+
+
 def ui_chat_get_dialogs(acc_id="", filter_type="all", search_q=""):
+    """
+    Fetches EVERY SINGLE joined channel, supergroup, forum, private chat, and archived chat
+    (no 120 cap) + resolves direct @username / t.me/ links so zero joined channels are ever hidden.
+    """
     async def _fetch():
         cli, resolved_id = await get_browser_client(acc_id)
         if not cli:
             return {"ok": False, "msg": "Please login Telegram first!", "acc_id": "", "chats": []}
 
         ftype = (filter_type or "all").strip().lower()
-        q = (search_q or "").strip().lower()
+        raw_q = (search_q or "").strip()
+        q = raw_q.lower()
         out = []
+        seen_ids = set()
 
-        async for d in cli.iter_dialogs(limit=120):
-            if d.is_channel and not d.is_group:
-                ctype = "channel"
-            elif d.is_group:
-                ctype = "group"
-            else:
-                ctype = "private"
+        async def _collect_from_folder(folder_id, is_archived):
+            try:
+                async for d in cli.iter_dialogs(limit=None, folder=folder_id):
+                    cid_s = str(d.id)
+                    if cid_s in seen_ids:
+                        continue
+                    seen_ids.add(cid_s)
 
-            if ftype in ("channel", "group", "private") and ctype != ftype:
-                continue
+                    ctype, is_forum = _classify_entity_dialog(d.entity, d.is_channel, d.is_group)
 
-            title = (d.name or str(d.id)).strip()
-            uname = (getattr(d.entity, "username", None) or "").lower()
-            if q and (q not in title.lower()) and (q not in uname):
-                continue
+                    if ftype == "archived":
+                        if not is_archived:
+                            continue
+                    elif ftype in ("channel", "group", "private"):
+                        if ctype != ftype:
+                            continue
 
-            last_txt = ""
-            last_time = ""
-            if getattr(d, "message", None):
-                m = d.message
-                if getattr(m, "date", None):
-                    try:
-                        local_dt = m.date.astimezone()
-                        last_time = local_dt.strftime("%H:%M")
-                    except Exception:
-                        pass
-                if getattr(m, "video", None) or is_video_message(m):
-                    last_txt = "🎬 Video" + (f": {m.text.splitlines()[0][:35]}" if (m.text or "").strip() else "")
-                elif getattr(m, "photo", None):
-                    last_txt = "🖼️ Photo"
-                elif getattr(m, "document", None):
-                    fname = getattr(getattr(m, "file", None), "name", None) or "File"
-                    last_txt = f"📄 {fname[:35]}"
-                elif (m.text or "").strip():
-                    last_txt = m.text.strip().splitlines()[0][:45]
+                    title = (d.name or cid_s).strip()
+                    uname = (getattr(d.entity, "username", None) or "").lower()
+                    if q and (q not in title.lower()) and (q not in uname) and (q not in cid_s):
+                        continue
 
-            out.append({
-                "id": str(d.id),
-                "title": title,
-                "type": ctype,
-                "unread": int(getattr(d, "unread_count", 0) or 0),
-                "last_msg": last_txt,
-                "last_time": last_time,
-                "restricted": bool(getattr(d.entity, "noforwards", False))
-            })
+                    last_txt = ""
+                    last_time = ""
+                    if getattr(d, "message", None):
+                        m = d.message
+                        if getattr(m, "date", None):
+                            try:
+                                local_dt = m.date.astimezone()
+                                last_time = local_dt.strftime("%H:%M")
+                            except Exception:
+                                pass
+                        if getattr(m, "video", None) or is_video_message(m):
+                            last_txt = "🎬 Video" + (f": {m.text.splitlines()[0][:35]}" if (m.text or "").strip() else "")
+                        elif getattr(m, "photo", None):
+                            last_txt = "🖼️ Photo"
+                        elif getattr(m, "document", None):
+                            fname = getattr(getattr(m, "file", None), "name", None) or "File"
+                            last_txt = f"📄 {fname[:35]}"
+                        elif (m.text or "").strip():
+                            last_txt = m.text.strip().splitlines()[0][:45]
+
+                    out.append({
+                        "id": cid_s,
+                        "title": title,
+                        "username": getattr(d.entity, "username", None) or "",
+                        "type": ctype,
+                        "is_forum": is_forum,
+                        "archived": is_archived,
+                        "pinned": bool(getattr(d, "pinned", False)),
+                        "unread": int(getattr(d, "unread_count", 0) or 0),
+                        "last_msg": last_txt,
+                        "last_time": last_time,
+                        "restricted": bool(getattr(d.entity, "noforwards", False))
+                    })
+            except Exception:
+                pass
+
+        # Fetch BOTH Main list (folder=0) and Archived list (folder=1) with limit=None!
+        await _collect_from_folder(0, False)
+        await _collect_from_folder(1, True)
+
+        # If search_q is a link, @username, or numeric ID, also resolve directly so any joined/public channel opens immediately
+        if raw_q:
+            try:
+                target_ent = None
+                m = LINK_PATTERN.search(raw_q)
+                if m:
+                    cid = int(f"-100{m.group(1)}")
+                    target_ent = await cli.get_entity(cid)
+                elif re.fullmatch(r"-?\d+", raw_q):
+                    target_ent = await cli.get_entity(int(raw_q))
+                elif "t.me/" in q or raw_q.startswith("@"):
+                    clean = raw_q.replace("https://t.me/", "").replace("http://t.me/", "").strip("/@").split("/")[0]
+                    if clean and clean.lower() != "c":
+                        target_ent = await cli.get_entity(clean)
+
+                if target_ent is not None:
+                    full_id = int(f"-100{target_ent.id}") if (hasattr(target_ent, "broadcast") or hasattr(target_ent, "megagroup")) else int(target_ent.id)
+                    if str(full_id) not in seen_ids:
+                        ctype, is_forum = _classify_entity_dialog(target_ent)
+                        title = (getattr(target_ent, "title", None) or f"{getattr(target_ent, 'first_name', '')} {getattr(target_ent, 'last_name', '')}").strip() or str(full_id)
+                        out.insert(0, {
+                            "id": str(full_id),
+                            "title": title,
+                            "username": getattr(target_ent, "username", None) or "",
+                            "type": ctype,
+                            "is_forum": is_forum,
+                            "archived": False,
+                            "pinned": False,
+                            "unread": 0,
+                            "last_msg": "🔗 Direct Channel / Chat Match",
+                            "last_time": "",
+                            "restricted": bool(getattr(target_ent, "noforwards", False))
+                        })
+            except Exception:
+                pass
 
         return {
             "ok": True,
             "acc_id": resolved_id,
+            "total_count": len(out),
             "stream_port": stream_server_port,
             "chats": out
         }
 
     try:
-        return json.dumps(run_coro(_fetch(), 35))
+        return json.dumps(run_coro(_fetch(), 45))
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e), "acc_id": "", "chats": []})
 
 
-def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
+def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, topic_id=0, limit=30):
     async def _fetch():
         cli, resolved_id = await get_browser_client(acc_id)
         if not cli:
@@ -3625,10 +3738,62 @@ def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
         chat_title = getattr(ent, "title", None) or (
             f"{getattr(ent, 'first_name', '')} {getattr(ent, 'last_name', '')}".strip() or str(cid)
         )
+        uname = getattr(ent, "username", None) or ""
+        members_cnt = getattr(ent, "participants_count", None) or 0
+        is_forum = bool(getattr(ent, "forum", False))
+        is_left = bool(getattr(ent, "left", False))
+        is_restricted = bool(getattr(ent, "noforwards", False))
+
+        sub_info_parts = []
+        if members_cnt:
+            sub_info_parts.append(f"{members_cnt:,} members")
+        elif getattr(ent, "status", None):
+            st_name = type(ent.status).__name__.replace("UserStatus", "")
+            if st_name:
+                sub_info_parts.append(st_name)
+        if is_restricted:
+            sub_info_parts.append("🔒 Protected")
+        if uname:
+            sub_info_parts.append(f"@{uname}")
+
+        # Fetch Topics if this is a Forum group
+        topics_out = []
+        if is_forum:
+            try:
+                tres = await cli(GetForumTopicsRequest(
+                    channel=cid, offset_date=0, offset_id=0, offset_topic=0, limit=100
+                ))
+                for t in tres.topics:
+                    topics_out.append({
+                        "id": int(t.id),
+                        "title": getattr(t, "title", f"Topic #{t.id}")
+                    })
+            except Exception:
+                pass
+
+        # Fetch Pinned message preview if any
+        pinned_preview = ""
+        pinned_msg_id = 0
+        try:
+            async for pm in cli.iter_messages(cid, filter=None, ids=None, search="", limit=1):
+                pass
+            p_msgs = await cli.get_messages(cid, ids=None, limit=1)
+            # Check entity pinned_msg_id via full channel/chat if available
+            from telethon.tl.types import InputMessagesFilterPinned
+            pin_list = await cli.get_messages(cid, filter=InputMessagesFilterPinned(), limit=1)
+            if pin_list and len(pin_list) > 0:
+                pmsg = pin_list[0]
+                pinned_msg_id = int(pmsg.id)
+                ptxt = (pmsg.text or "").strip().splitlines()[0][:55] if (pmsg.text or "").strip() else "Pinned Media"
+                pinned_preview = f"📌 #{pinned_msg_id}: {ptxt}"
+        except Exception:
+            pass
 
         kwargs = {"limit": int(limit)}
         if int(offset_id or 0) > 0:
             kwargs["offset_id"] = int(offset_id)
+        if int(topic_id or 0) > 0:
+            kwargs["reply_to"] = int(topic_id)
 
         raw_msgs = []
         async for m in cli.iter_messages(cid, **kwargs):
@@ -3646,6 +3811,29 @@ def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
             if not sender_name:
                 sender_name = chat_title
 
+            # Forwarded info
+            fwd_from = ""
+            if getattr(m, "fwd_from", None):
+                fwd_from = getattr(m.fwd_from, "from_name", None) or "Forwarded Channel/User"
+
+            # Reply quote preview
+            reply_preview = ""
+            if getattr(m, "reply_to", None) and getattr(m.reply_to, "reply_to_msg_id", None):
+                r_mid = int(m.reply_to.reply_to_msg_id)
+                if r_mid != int(topic_id or 0):
+                    try:
+                        rmsg = await m.get_reply_message()
+                        if rmsg:
+                            r_sender = "You" if rmsg.out else (
+                                getattr(getattr(rmsg, "sender", None), "first_name", None)
+                                or getattr(getattr(rmsg, "sender", None), "title", None)
+                                or "Message"
+                            )
+                            r_body = (rmsg.text or "").strip().splitlines()[0][:45] if (rmsg.text or "").strip() else "Media"
+                            reply_preview = f"{r_sender}: {r_body}"
+                    except Exception:
+                        reply_preview = f"Message #{r_mid}"
+
             t_str = ""
             if getattr(m, "date", None):
                 try:
@@ -3657,6 +3845,7 @@ def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
             fname = ""
             sz_mb = 0.0
             dur_str = ""
+            has_thumb = False
 
             is_m = bool(m.media and not isinstance(m.media, MessageMediaWebPage))
             if is_m:
@@ -3665,26 +3854,43 @@ def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
                     sz_mb = round((getattr(getattr(m, "file", None), "size", 0) or 0) / (1024 * 1024), 1)
                     fname = getattr(getattr(m, "file", None), "name", None) or f"Video_{m.id}.mp4"
                     dur_str = _format_duration(getattr(getattr(m, "file", None), "duration", 0))
+                    has_thumb = bool(getattr(getattr(m, "document", None), "thumbs", None))
                     if getattr(m, "document", None):
                         stream_doc_cache[(resolved_id, cid, int(m.id))] = m.document
                 elif m.document:
                     mtype = "file"
                     sz_mb = round((getattr(getattr(m, "file", None), "size", 0) or 0) / (1024 * 1024), 1)
                     fname = getattr(getattr(m, "file", None), "name", None) or f"File_{m.id}"
+                    has_thumb = bool(getattr(m.document, "thumbs", None))
                 elif m.photo:
                     mtype = "photo"
                     fname = f"Photo_{m.id}.jpg"
+                    has_thumb = True
+
+            # Direct message link
+            raw_cid = str(cid)
+            if uname:
+                msg_link = f"https://t.me/{uname}/{m.id}"
+            elif raw_cid.startswith("-100"):
+                msg_link = f"https://t.me/c/{raw_cid[4:]}/{m.id}"
+            else:
+                msg_link = ""
 
             raw_msgs.append({
                 "id": int(m.id),
                 "out": bool(m.out),
                 "sender": sender_name[:32],
+                "fwd_from": fwd_from[:36],
+                "reply_preview": reply_preview,
                 "time": t_str,
                 "text": (m.text or "").strip(),
                 "media_type": mtype,
                 "file_name": fname,
                 "size_mb": sz_mb,
-                "duration": dur_str
+                "duration": dur_str,
+                "has_thumb": has_thumb,
+                "msg_link": msg_link,
+                "views": int(getattr(m, "views", 0) or 0)
             })
 
         raw_msgs.reverse()  # Oldest at top, newest at bottom
@@ -3693,12 +3899,17 @@ def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
             "acc_id": resolved_id,
             "chat_id": str(cid),
             "chat_title": chat_title,
+            "sub_info": " • ".join(sub_info_parts),
+            "is_forum": is_forum,
+            "is_left": is_left,
+            "topics": topics_out,
+            "pinned_preview": pinned_preview,
             "stream_port": stream_server_port,
             "messages": raw_msgs
         }
 
     try:
-        return json.dumps(run_coro(_fetch(), 35))
+        return json.dumps(run_coro(_fetch(), 40))
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e), "messages": []})
 
@@ -3719,6 +3930,93 @@ def ui_chat_send_text(acc_id="", chat_id="", text="", reply_to_id=0):
 
     try:
         return json.dumps(run_coro(_send(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_chat_send_file(acc_id="", chat_id="", file_path="", caption="", reply_to_id=0):
+    fpath = (file_path or "").strip()
+    if not fpath or not os.path.exists(fpath):
+        return json.dumps({"ok": False, "msg": "File nahi mili!"})
+
+    async def _send_file():
+        cli, _ = await get_browser_client(acc_id)
+        if not cli:
+            return {"ok": False, "msg": "Account not connected!"}
+        cid = int(str(chat_id).strip())
+        r_id = int(reply_to_id or 0) or None
+        fname = os.path.basename(fpath)
+        cap = (caption or "").strip()
+        add_log(f"📤 Sending file to chat: {fname}...")
+        cb = make_progress_cb(f"📤 {fname}")
+        await cli.send_file(
+            cid,
+            fpath,
+            caption=cap,
+            reply_to=r_id,
+            supports_streaming=fname.lower().endswith((".mp4", ".mkv", ".mov", ".webm")),
+            progress_callback=cb
+        )
+        set_progress(100, f"✅ Sent: {fname}")
+        try:
+            os.remove(fpath)
+        except Exception:
+            pass
+        return {"ok": True, "msg": f"✅ Sent: {fname}"}
+
+    try:
+        return json.dumps(run_coro(_send_file(), 180))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_chat_msg_action(acc_id="", chat_id="", msg_id=0, action="", extra_arg=""):
+    async def _act():
+        cli, _ = await get_browser_client(acc_id)
+        if not cli:
+            return {"ok": False, "msg": "Account not connected!"}
+        cid = int(str(chat_id).strip())
+        mid = int(msg_id or 0)
+        act = (action or "").strip().lower()
+
+        if act == "delete":
+            await cli.delete_messages(cid, [mid])
+            return {"ok": True, "msg": "🗑️ Message deleted!"}
+        elif act == "edit":
+            new_txt = (extra_arg or "").strip()
+            if not new_txt:
+                return {"ok": False, "msg": "New text khali hai!"}
+            await cli.edit_message(cid, mid, new_txt)
+            return {"ok": True, "msg": "✏️ Message edited!"}
+        elif act == "pin":
+            await cli(UpdatePinnedMessageRequest(peer=cid, id=mid, silent=True))
+            return {"ok": True, "msg": "📌 Message pinned!"}
+        elif act == "forward":
+            target_cid = int(str(extra_arg).strip())
+            await cli.forward_messages(target_cid, [mid], cid)
+            return {"ok": True, "msg": "↪️ Forwarded!"}
+        elif act == "join":
+            await cli(JoinChannelRequest(cid))
+            return {"ok": True, "msg": "✅ Joined channel/group!"}
+        elif act == "leave":
+            await cli(LeaveChannelRequest(cid))
+            return {"ok": True, "msg": "🚪 Left channel/group!"}
+        elif act == "mute":
+            await cli(UpdateNotifySettingsRequest(
+                peer=cid,
+                settings=InputPeerNotifySettings(mute_until=2147483647)
+            ))
+            return {"ok": True, "msg": "🔇 Chat muted!"}
+        elif act == "unmute":
+            await cli(UpdateNotifySettingsRequest(
+                peer=cid,
+                settings=InputPeerNotifySettings(mute_until=0)
+            ))
+            return {"ok": True, "msg": "🔔 Chat unmuted!"}
+        return {"ok": False, "msg": "Unknown action"}
+
+    try:
+        return json.dumps(run_coro(_act(), 25))
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e)})
 
