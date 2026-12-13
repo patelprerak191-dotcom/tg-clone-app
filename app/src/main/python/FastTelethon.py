@@ -1,3 +1,4 @@
+# TG Clone Pro - FastTelethon RAM Pipe v2
 import asyncio
 import hashlib
 import inspect
