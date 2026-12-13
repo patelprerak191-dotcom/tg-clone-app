@@ -68,6 +68,8 @@ jobs:
           KEY_PASS: ${{ secrets.KEY_PASS }}
           BUILD_NUMBER: ${{ github.run_number }}
           UPDATE_JSON_URL: https://github.com/${{ github.repository }}/releases/download/latest/version.json
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: gradle testDebugUnitTest assembleRelease --no-daemon
 
       - name: Generate Signed Release Metadata with SHA-256
