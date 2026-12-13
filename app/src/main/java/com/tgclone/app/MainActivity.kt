@@ -478,7 +478,7 @@ class MainActivity : Activity() {
                 android.app.Notification.Builder(this)
             }
             val notif = builder
-                .setContentTitle("🚀 TG Clone Update v$versionName Available!")
+                .setContentTitle("🚀 oT gram Update v$versionName Available!")
                 .setContentText("Tap karke in-app download aur update karein: $notes")
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
@@ -812,14 +812,22 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(4, 0, 4, 14)
         }
+        val logoView = ImageView(this).apply {
+            setImageResource(R.drawable.app_logo_badge)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(92, 92).apply {
+                setMargins(0, 0, 18, 0)
+            }
+        }
+        headerRow.addView(logoView)
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "⚡ TG Clone Pro"
+            text = "oT gram"
             setTextColor(Color.WHITE)
-            textSize = 21f
+            textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
         })
         titleCol.addView(TextView(this).apply {
@@ -954,7 +962,7 @@ class MainActivity : Activity() {
         })
 
         activationCard.addView(makeBtn("💬 Request Token from Admin (Telegram)", "#2563EB") {
-            val reqMsg = "Hello Admin! Mujhe TG Clone Pro ka Token chahiye.\n" +
+            val reqMsg = "Hello Admin! Mujhe oT gram ka Token chahiye.\n" +
                          "Device: ${getDeviceModelName()}\n" +
                          "Device ID: $devId"
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
