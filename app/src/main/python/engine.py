@@ -137,6 +137,9 @@ DOWNLOAD_DIR = ""
 loop = None
 user_client = None
 upload_user_client = None   # Linked Account B (Target Uploader ID)
+chat_browser_clients = {}   # acc_id_str -> TelegramClient for in-app Chats tab
+stream_server_port = 0
+stream_doc_cache = {}       # (acc_id, chat_id, msg_id) -> Document
 bot_clients = {}       # username_lower -> TelegramClient
 bot_rr_index = 0
 login_client = None
@@ -1741,6 +1744,7 @@ def init_engine(*args):
         pause_event.set()
         monitor_queue = asyncio.Queue()
         monitor_lock = asyncio.Lock()
+        loop.create_task(start_local_stream_server())
         loop.create_task(license_watchdog_worker())
         loop.create_task(connect_saved_session())
         loop.create_task(monitor_backfill_worker())
@@ -3326,5 +3330,548 @@ def ui_admin_manage_token(secret_str, token_str, action):
             _sb_request("DELETE", f"app_licenses?token=eq.{q_tok}")
             return json.dumps({"ok": True, "msg": f"🗑️ Deleted {tok}!"})
         return json.dumps({"ok": False, "msg": "Unknown action"})
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+# ---------------- IN-APP TELEGRAM CHATS BROWSER & LOCAL LOOPBACK STREAMER ----------------
+async def get_browser_client(acc_id=""):
+    target_id = str(acc_id or "").strip()
+    active_id = str(db.get("active_account_id") or "").strip()
+    upload_id = str(db.get("upload_account_id") or "").strip()
+
+    if not target_id or target_id == active_id:
+        if await ensure_user_connected():
+            return user_client, active_id
+        return None, ""
+
+    if target_id == upload_id:
+        ucli = await ensure_linked_uploader_connected()
+        if ucli:
+            return ucli, upload_id
+
+    existing = chat_browser_clients.get(target_id)
+    if existing:
+        try:
+            if not existing.is_connected():
+                await existing.connect()
+            if await existing.is_user_authorized():
+                return existing, target_id
+        except Exception:
+            pass
+
+    acc_entry = None
+    for a in db.get("accounts", []):
+        if str(a.get("id")) == target_id:
+            acc_entry = a
+            break
+    if not acc_entry or not acc_entry.get("session"):
+        if await ensure_user_connected():
+            return user_client, active_id
+        return None, ""
+
+    aid, ahash = get_effective_api()
+    if not aid or not ahash:
+        return None, ""
+
+    cli = TelegramClient(StringSession(acc_entry["session"]), aid, ahash)
+    await cli.connect()
+    if not await cli.is_user_authorized():
+        return None, ""
+    chat_browser_clients[target_id] = cli
+    return cli, target_id
+
+
+def _format_duration(sec_val):
+    try:
+        s = int(sec_val or 0)
+        if s <= 0:
+            return ""
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        if h > 0:
+            return f"{h}:{m:02d}:{sec:02d}"
+        return f"{m}:{sec:02d}"
+    except Exception:
+        return ""
+
+
+async def _handle_stream_http_client(reader, writer):
+    try:
+        req_line = await asyncio.wait_for(reader.readline(), timeout=10)
+        if not req_line:
+            return
+        parts = req_line.decode("utf-8", errors="ignore").strip().split()
+        if len(parts) < 2:
+            return
+        method, raw_target = parts[0].upper(), parts[1]
+
+        headers = {}
+        while True:
+            hline = await asyncio.wait_for(reader.readline(), timeout=10)
+            if not hline or hline in (b"\r\n", b"\n"):
+                break
+            dec = hline.decode("utf-8", errors="ignore").strip()
+            if ":" in dec:
+                k, v = dec.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        parsed = urllib.parse.urlparse(raw_target)
+        if parsed.path != "/stream":
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        qs = urllib.parse.parse_qs(parsed.query)
+        acc_id = (qs.get("acc_id") or [""])[0]
+        chat_id_s = (qs.get("chat_id") or ["0"])[0]
+        msg_id_s = (qs.get("msg_id") or ["0"])[0]
+
+        chat_id = int(chat_id_s)
+        msg_id = int(msg_id_s)
+
+        cli, resolved_acc = await get_browser_client(acc_id)
+        if not cli:
+            writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        cache_key = (resolved_acc, chat_id, msg_id)
+        doc = stream_doc_cache.get(cache_key)
+        if not doc:
+            msg = await cli.get_messages(chat_id, ids=msg_id)
+            if not msg or not getattr(msg, "document", None):
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            doc = msg.document
+            if len(stream_doc_cache) > 60:
+                stream_doc_cache.pop(next(iter(stream_doc_cache)))
+            stream_doc_cache[cache_key] = doc
+
+        total_size = int(getattr(doc, "size", 0) or 0)
+        if total_size <= 0:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        mime = getattr(doc, "mime_type", None) or "video/mp4"
+        if not mime.startswith("video/"):
+            mime = "video/mp4"
+
+        range_hdr = headers.get("range", "")
+        start = 0
+        end = total_size - 1
+        is_partial = False
+
+        if range_hdr.startswith("bytes="):
+            is_partial = True
+            rng = range_hdr[6:].split(",")[0].strip()
+            s_part, e_part = rng.split("-", 1)
+            if s_part.strip():
+                start = max(0, int(s_part.strip()))
+            if e_part.strip():
+                end = min(total_size - 1, int(e_part.strip()))
+            if start > end or start >= total_size:
+                resp_hdr = (
+                    f"HTTP/1.1 416 Range Not Satisfiable\r\n"
+                    f"Content-Range: bytes */{total_size}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("utf-8")
+                writer.write(resp_hdr)
+                await writer.drain()
+                return
+
+        length = (end - start) + 1
+        if is_partial:
+            resp_hdr = (
+                f"HTTP/1.1 206 Partial Content\r\n"
+                f"Content-Type: {mime}\r\n"
+                f"Accept-Ranges: bytes\r\n"
+                f"Content-Length: {length}\r\n"
+                f"Content-Range: bytes {start}-{end}/{total_size}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8")
+        else:
+            resp_hdr = (
+                f"HTTP/1.1 200 OK\r\n"
+                f"Content-Type: {mime}\r\n"
+                f"Accept-Ranges: bytes\r\n"
+                f"Content-Length: {length}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8")
+
+        writer.write(resp_hdr)
+        await writer.drain()
+
+        if method == "HEAD":
+            return
+
+        sent_bytes = 0
+        async for chunk in cli.iter_download(doc, offset=start, limit=length, request_size=512 * 1024):
+            if not chunk:
+                break
+            rem = length - sent_bytes
+            if rem <= 0:
+                break
+            if len(chunk) > rem:
+                chunk = chunk[:rem]
+            writer.write(chunk)
+            await writer.drain()
+            sent_bytes += len(chunk)
+            if sent_bytes >= length:
+                break
+
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def start_local_stream_server():
+    global stream_server_port
+    try:
+        server = await asyncio.start_server(_handle_stream_http_client, "127.0.0.1", 0)
+        sock = server.sockets[0]
+        stream_server_port = int(sock.getsockname()[1])
+        async with server:
+            await server.serve_forever()
+    except Exception as e:
+        add_log(f"⚠️ Local player server warn: {e}")
+
+
+def ui_chat_get_dialogs(acc_id="", filter_type="all", search_q=""):
+    async def _fetch():
+        cli, resolved_id = await get_browser_client(acc_id)
+        if not cli:
+            return {"ok": False, "msg": "Please login Telegram first!", "acc_id": "", "chats": []}
+
+        ftype = (filter_type or "all").strip().lower()
+        q = (search_q or "").strip().lower()
+        out = []
+
+        async for d in cli.iter_dialogs(limit=120):
+            if d.is_channel and not d.is_group:
+                ctype = "channel"
+            elif d.is_group:
+                ctype = "group"
+            else:
+                ctype = "private"
+
+            if ftype in ("channel", "group", "private") and ctype != ftype:
+                continue
+
+            title = (d.name or str(d.id)).strip()
+            uname = (getattr(d.entity, "username", None) or "").lower()
+            if q and (q not in title.lower()) and (q not in uname):
+                continue
+
+            last_txt = ""
+            last_time = ""
+            if getattr(d, "message", None):
+                m = d.message
+                if getattr(m, "date", None):
+                    try:
+                        local_dt = m.date.astimezone()
+                        last_time = local_dt.strftime("%H:%M")
+                    except Exception:
+                        pass
+                if getattr(m, "video", None) or is_video_message(m):
+                    last_txt = "🎬 Video" + (f": {m.text.splitlines()[0][:35]}" if (m.text or "").strip() else "")
+                elif getattr(m, "photo", None):
+                    last_txt = "🖼️ Photo"
+                elif getattr(m, "document", None):
+                    fname = getattr(getattr(m, "file", None), "name", None) or "File"
+                    last_txt = f"📄 {fname[:35]}"
+                elif (m.text or "").strip():
+                    last_txt = m.text.strip().splitlines()[0][:45]
+
+            out.append({
+                "id": str(d.id),
+                "title": title,
+                "type": ctype,
+                "unread": int(getattr(d, "unread_count", 0) or 0),
+                "last_msg": last_txt,
+                "last_time": last_time,
+                "restricted": bool(getattr(d.entity, "noforwards", False))
+            })
+
+        return {
+            "ok": True,
+            "acc_id": resolved_id,
+            "stream_port": stream_server_port,
+            "chats": out
+        }
+
+    try:
+        return json.dumps(run_coro(_fetch(), 35))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e), "acc_id": "", "chats": []})
+
+
+def ui_chat_get_messages(acc_id="", chat_id="", offset_id=0, limit=30):
+    async def _fetch():
+        cli, resolved_id = await get_browser_client(acc_id)
+        if not cli:
+            return {"ok": False, "msg": "Account not connected!", "messages": []}
+
+        cid = int(str(chat_id).strip())
+        ent = await cli.get_entity(cid)
+        chat_title = getattr(ent, "title", None) or (
+            f"{getattr(ent, 'first_name', '')} {getattr(ent, 'last_name', '')}".strip() or str(cid)
+        )
+
+        kwargs = {"limit": int(limit)}
+        if int(offset_id or 0) > 0:
+            kwargs["offset_id"] = int(offset_id)
+
+        raw_msgs = []
+        async for m in cli.iter_messages(cid, **kwargs):
+            if m.action:
+                continue
+
+            sender_name = ""
+            if m.out:
+                sender_name = "You"
+            elif getattr(m, "sender", None):
+                s = m.sender
+                sender_name = getattr(s, "title", None) or (
+                    f"{getattr(s, 'first_name', '')} {getattr(s, 'last_name', '')}".strip()
+                )
+            if not sender_name:
+                sender_name = chat_title
+
+            t_str = ""
+            if getattr(m, "date", None):
+                try:
+                    t_str = m.date.astimezone().strftime("%d/%m %H:%M")
+                except Exception:
+                    pass
+
+            mtype = ""
+            fname = ""
+            sz_mb = 0.0
+            dur_str = ""
+
+            is_m = bool(m.media and not isinstance(m.media, MessageMediaWebPage))
+            if is_m:
+                if m.video or is_video_message(m):
+                    mtype = "video"
+                    sz_mb = round((getattr(getattr(m, "file", None), "size", 0) or 0) / (1024 * 1024), 1)
+                    fname = getattr(getattr(m, "file", None), "name", None) or f"Video_{m.id}.mp4"
+                    dur_str = _format_duration(getattr(getattr(m, "file", None), "duration", 0))
+                    if getattr(m, "document", None):
+                        stream_doc_cache[(resolved_id, cid, int(m.id))] = m.document
+                elif m.document:
+                    mtype = "file"
+                    sz_mb = round((getattr(getattr(m, "file", None), "size", 0) or 0) / (1024 * 1024), 1)
+                    fname = getattr(getattr(m, "file", None), "name", None) or f"File_{m.id}"
+                elif m.photo:
+                    mtype = "photo"
+                    fname = f"Photo_{m.id}.jpg"
+
+            raw_msgs.append({
+                "id": int(m.id),
+                "out": bool(m.out),
+                "sender": sender_name[:32],
+                "time": t_str,
+                "text": (m.text or "").strip(),
+                "media_type": mtype,
+                "file_name": fname,
+                "size_mb": sz_mb,
+                "duration": dur_str
+            })
+
+        raw_msgs.reverse()  # Oldest at top, newest at bottom
+        return {
+            "ok": True,
+            "acc_id": resolved_id,
+            "chat_id": str(cid),
+            "chat_title": chat_title,
+            "stream_port": stream_server_port,
+            "messages": raw_msgs
+        }
+
+    try:
+        return json.dumps(run_coro(_fetch(), 35))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e), "messages": []})
+
+
+def ui_chat_send_text(acc_id="", chat_id="", text="", reply_to_id=0):
+    body = (text or "").strip()
+    if not body:
+        return json.dumps({"ok": False, "msg": "Message khali hai!"})
+
+    async def _send():
+        cli, _ = await get_browser_client(acc_id)
+        if not cli:
+            return {"ok": False, "msg": "Account not connected!"}
+        cid = int(str(chat_id).strip())
+        r_id = int(reply_to_id or 0) or None
+        await cli.send_message(cid, body, reply_to=r_id)
+        return {"ok": True, "msg": "Sent!"}
+
+    try:
+        return json.dumps(run_coro(_send(), 20))
+    except Exception as e:
+        return json.dumps({"ok": False, "msg": str(e)})
+
+
+async def _run_chat_media_transfer(acc_id, src_chat_id, msg_id, mode, custom_name):
+    global current_task, last_finish_time
+    pause_event.set()
+    status_msg = None
+    uploader = None
+    dest_id = None
+
+    try:
+        cli, _ = await get_browser_client(acc_id)
+        if not cli:
+            add_log("❌ Source account not connected!")
+            return
+
+        msg = await cli.get_messages(src_chat_id, ids=msg_id)
+        if not msg or not msg.media or isinstance(msg.media, MessageMediaWebPage):
+            add_log("❌ Media message nahi mila!")
+            return
+
+        to_telegram = (mode or "telegram").strip().lower() == "telegram"
+        if not to_telegram:
+            os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+            ext = (getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")).lower()
+            if msg.video or ext in (".mkv", ".mov", ".webm", ".avi"):
+                ext = ".mp4"
+            default_fname = getattr(msg.file, "name", None) or f"TG_{msg_id}_{int(time.time())}{ext}"
+            final_fname = sanitize_filename(custom_name, default_fname, ext)
+            out_path = os.path.join(DOWNLOAD_DIR, final_fname)
+            dl_cb = make_progress_cb(f"⬇️ {final_fname}")
+            if msg.document:
+                with open(out_path, "wb") as out:
+                    await download_file(
+                        cli, msg.document, out,
+                        progress_callback=dl_cb,
+                        wait_callback=make_wait_cb(),
+                        safe_mode=is_safe_mode()
+                    )
+            else:
+                out_path = await cli.download_media(msg, file=out_path, progress_callback=dl_cb)
+            set_progress(100, f"✅ Saved: {os.path.basename(out_path)}")
+            add_log(f"✅ Saved to Download/TGClone: {os.path.basename(out_path)}")
+            return
+
+        dest = db.get("dest_chat")
+        if not dest:
+            add_log("❌ Pehle Clone tab me Target Group select karein!")
+            return
+
+        dest_id = dest["id"]
+        dest_topic = dest.get("topic_id")
+        use_bot = bool(db.get("bot_pool"))
+        uploader, is_bot_up = await pick_next_uploader(dest_id, prefer_bot=use_bot)
+        safe = is_safe_mode()
+
+        orig_ext = (getattr(msg.file, "ext", None) or (".jpg" if msg.photo else ".mp4")).lower()
+        orig_name = getattr(msg.file, "name", None) or f"Video_{msg.id}{orig_ext}"
+        is_video = is_video_message(msg)
+        default_up_name = f"{os.path.splitext(orig_name)[0]}.mp4" if (is_video and orig_ext != ".mp4") else orig_name
+        upload_name = sanitize_filename(custom_name, default_up_name, ".mp4" if is_video else orig_ext)
+        clean_caption = apply_caption_rules(msg.text or "", is_media=True)
+
+        try:
+            status_msg = await uploader.send_message(
+                dest_id,
+                f"⚡ RAM Streaming **{upload_name}**...",
+                reply_to=dest_topic
+            )
+        except Exception:
+            status_msg = None
+
+        async def _upd_grp(txt):
+            if status_msg:
+                try:
+                    await uploader.edit_message(dest_id, status_msg.id, txt)
+                except Exception:
+                    pass
+
+        send_kwargs = {"caption": clean_caption, "reply_to": dest_topic}
+        if msg.document:
+            attrs = []
+            has_vid_attr = False
+            for a in (getattr(msg.document, "attributes", None) or []):
+                if isinstance(a, DocumentAttributeVideo):
+                    has_vid_attr = True
+                    attrs.append(DocumentAttributeVideo(
+                        duration=a.duration, w=a.w, h=a.h,
+                        round_message=getattr(a, "round_message", False),
+                        supports_streaming=True
+                    ))
+                elif not isinstance(a, DocumentAttributeFilename):
+                    attrs.append(a)
+            if is_video and not has_vid_attr:
+                attrs.append(DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True))
+            attrs.append(DocumentAttributeFilename(file_name=upload_name))
+            send_kwargs["attributes"] = attrs
+            send_kwargs["supports_streaming"] = is_video
+
+            if getattr(msg.document, "thumbs", None):
+                try:
+                    tbuf = io.BytesIO()
+                    await cli.download_media(msg, thumb=-1, file=tbuf)
+                    if tbuf.tell() > 0:
+                        tbuf.seek(0)
+                        tbuf.name = "thumb.jpg"
+                        send_kwargs["thumb"] = tbuf
+                except Exception:
+                    pass
+
+            stream_cb = make_progress_cb(f"⚡ {upload_name} RAM", _upd_grp)
+            up = await stream_transfer_file(
+                cli, uploader, msg.document,
+                file_name=upload_name,
+                progress_callback=stream_cb,
+                safe_mode=safe
+            )
+            await uploader.send_file(dest_id, up, **send_kwargs)
+        else:
+            pbuf = io.BytesIO()
+            await cli.download_media(msg, file=pbuf)
+            pbuf.seek(0)
+            pbuf.name = upload_name
+            await uploader.send_file(dest_id, pbuf, **send_kwargs)
+
+        set_progress(100, f"✅ Sent: {upload_name}")
+        add_log(f"✅ Streamed -> {dest['title']}: {upload_name} (0 Storage)")
+    except asyncio.CancelledError:
+        add_log("🛑 Transfer cancelled.")
+    except Exception as e:
+        add_log(f"❌ Chat transfer error: {e}")
+    finally:
+        if uploader and dest_id and status_msg:
+            await delete_temp_status(uploader, dest_id, status_msg)
+        last_finish_time = time.time()
+        current_task = None
+
+
+def ui_chat_transfer_msg(acc_id="", chat_id="", msg_id=0, mode="telegram", custom_name=""):
+    if (current_task and not current_task.done()) or monitor_busy:
+        return json.dumps({"ok": False, "msg": "Another transfer is running!"})
+    if (mode or "telegram").strip().lower() == "telegram" and not db.get("dest_chat"):
+        return json.dumps({"ok": False, "msg": "Pehle 🎯 Clone tab me Target Group select karein!"})
+
+    async def _prep():
+        global current_task
+        current_task = asyncio.create_task(
+            _run_chat_media_transfer(acc_id, int(str(chat_id).strip()), int(msg_id), mode, custom_name)
+        )
+        return {"ok": True, "msg": "🚀 Started! Top bar me progress dekhein."}
+
+    try:
+        return json.dumps(run_coro(_prep(), 15))
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e)})
