@@ -1,7 +1,7 @@
 // Supabase Edge Function: supabase/functions/license-api/index.ts
 // Deploy with: supabase functions deploy license-api --no-verify-jwt
 // Required Secrets:
-//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY, LICENSE_SIGNING_SECRET, ADMIN_EMAIL
+//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, APP_ANON_KEY, LICENSE_SIGNING_SECRET, ADMIN_EMAIL
 
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
@@ -48,7 +48,7 @@ serve(async (req) => {
   const sbUrl = Deno.env.get("SUPABASE_URL") ?? "";
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   const signingSecret = Deno.env.get("LICENSE_SIGNING_SECRET") ?? "";
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+  const anonKey = Deno.env.get("APP_ANON_KEY") ?? "";
   const adminEmail = (Deno.env.get("ADMIN_EMAIL") ?? "").trim().toLowerCase();
 
   if (!sbUrl || !serviceKey || !signingSecret) {
