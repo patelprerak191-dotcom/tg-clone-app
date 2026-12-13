@@ -187,8 +187,9 @@ class MainActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(pal.surface)
-            val p = ThemeSystem.dp(this@MainActivity, 14)
+            background = ThemeSystem.roundedBg(pal.surface, 0, pal.stroke, this@MainActivity)
+            elevation = ThemeSystem.dp(this@MainActivity, 3).toFloat()
+            val p = ThemeSystem.dp(this@MainActivity, 16)
             setPadding(p, ThemeSystem.dp(this@MainActivity, 10), p, ThemeSystem.dp(this@MainActivity, 10))
         }
         val logoIv = ImageView(this).apply {
@@ -198,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {
                 setImageResource(android.R.drawable.sym_def_app_icon)
             }
-            layoutParams = LinearLayout.LayoutParams(ThemeSystem.dp(this@MainActivity, 36), ThemeSystem.dp(this@MainActivity, 36)).apply {
+            layoutParams = LinearLayout.LayoutParams(ThemeSystem.dp(this@MainActivity, 42), ThemeSystem.dp(this@MainActivity, 42)).apply {
                 setMargins(0, 0, ThemeSystem.dp(this@MainActivity, 10), 0)
             }
         }
@@ -209,12 +210,14 @@ class MainActivity : AppCompatActivity() {
         brandCol.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             setTextColor(pal.textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.DEFAULT_BOLD
         })
         headerStatusChip = TextView(this).apply {
-            text = "Connecting..."
+            text = "●  Connecting..."
             setTextColor(pal.accent)
+            setPadding(ThemeSystem.dp(this@MainActivity, 9), ThemeSystem.dp(this@MainActivity, 5), ThemeSystem.dp(this@MainActivity, 9), ThemeSystem.dp(this@MainActivity, 5))
+            background = ThemeSystem.roundedBg(pal.surfaceElevated, 20, pal.stroke, this@MainActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -273,7 +276,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         contentHost = FrameLayout(this).apply {
-            val pad = ThemeSystem.dp(this@MainActivity, 14)
+            val pad = ThemeSystem.dp(this@MainActivity, 16)
             setPadding(pad, pad, pad, pad)
         }
         contentScroll.addView(contentHost)
@@ -282,6 +285,11 @@ class MainActivity : AppCompatActivity() {
         // Bottom Navigation Bar (5 Tabs: Clone | Chats | Accounts | Bots | More)
         bottomNav = BottomNavigationView(this).apply {
             setBackgroundColor(pal.surface)
+            elevation = ThemeSystem.dp(this@MainActivity, 8).toFloat()
+            labelVisibilityMode = BottomNavigationView.LABEL_VISIBILITY_LABELED
+            itemRippleColor = android.content.res.ColorStateList.valueOf(pal.primary and 0x22FFFFFF)
+            itemIconTintList = android.content.res.ColorStateList.valueOf(pal.textSecondary)
+            itemTextColor = android.content.res.ColorStateList.valueOf(pal.textSecondary)
             menu.add(Menu.NONE, 0, 0, getString(R.string.tab_clone)).setIcon(R.drawable.ic_clone)
             menu.add(Menu.NONE, 1, 1, getString(R.string.tab_chats)).setIcon(R.drawable.ic_chats)
             menu.add(Menu.NONE, 2, 2, getString(R.string.tab_accounts)).setIcon(R.drawable.ic_accounts)
