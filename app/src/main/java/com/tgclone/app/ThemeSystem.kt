@@ -104,14 +104,16 @@ object ThemeSystem {
     fun card(ctx: Context, pal: AppPalette, fillOverride: Int? = null, strokeOverride: Int? = null): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(fillOverride ?: pal.surface, 16, strokeOverride ?: pal.stroke, ctx)
-            val pad = dp(ctx, 16)
+            background = roundedBg(fillOverride ?: pal.surface, 20, strokeOverride ?: pal.stroke, ctx)
+            elevation = dp(ctx, 2).toFloat()
+            clipToOutline = true
+            val pad = dp(ctx, 18)
             setPadding(pad, pad, pad, pad)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                setMargins(0, 0, 0, dp(ctx, 12))
+                setMargins(0, 0, 0, dp(ctx, 14))
             }
         }
     }
@@ -131,7 +133,7 @@ object ThemeSystem {
             addView(TextView(ctx).apply {
                 text = titleText
                 setTextColor(pal.textPrimary)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
                 typeface = Typeface.DEFAULT_BOLD
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
@@ -164,7 +166,8 @@ object ThemeSystem {
             typeface = Typeface.DEFAULT_BOLD
             isAllCaps = false
             minimumHeight = dp(ctx, 48) // P2 3.5: 48dp minimum touch target
-            background = roundedBg(bgColor, 12, null, ctx)
+            background = roundedBg(bgColor, 14, null, ctx)
+            elevation = dp(ctx, 2).toFloat()
             setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -214,7 +217,7 @@ object ThemeSystem {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             inputType = inputTypeFlags
             minimumHeight = dp(ctx, 48)
-            background = roundedBg(pal.bg, 12, pal.stroke, ctx)
+            background = roundedBg(pal.surfaceElevated, 14, pal.stroke, ctx)
             setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
