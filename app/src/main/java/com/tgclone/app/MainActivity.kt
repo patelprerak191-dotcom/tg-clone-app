@@ -186,10 +186,11 @@ class MainActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ThemeSystem.roundedBg(pal.surface, 0, pal.stroke, this@MainActivity)
-            elevation = ThemeSystem.dp(this@MainActivity, 3).toFloat()
-            val p = ThemeSystem.dp(this@MainActivity, 16)
-            setPadding(p, ThemeSystem.dp(this@MainActivity, 10), p, ThemeSystem.dp(this@MainActivity, 10))
+            setBackgroundColor(pal.surface)
+            elevation = ThemeSystem.dp(this@MainActivity, 1).toFloat()
+            val p = ThemeSystem.dp(this@MainActivity, 14)
+            setPadding(p, ThemeSystem.dp(this@MainActivity, 6), p, ThemeSystem.dp(this@MainActivity, 6))
+            minimumHeight = ThemeSystem.dp(this@MainActivity, 56)
         }
         val logoIv = ImageView(this).apply {
             contentDescription = "oT gram app logo"
@@ -198,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {
                 setImageResource(android.R.drawable.sym_def_app_icon)
             }
-            layoutParams = LinearLayout.LayoutParams(ThemeSystem.dp(this@MainActivity, 42), ThemeSystem.dp(this@MainActivity, 42)).apply {
+            layoutParams = LinearLayout.LayoutParams(ThemeSystem.dp(this@MainActivity, 34), ThemeSystem.dp(this@MainActivity, 34)).apply {
                 setMargins(0, 0, ThemeSystem.dp(this@MainActivity, 10), 0)
             }
         }
@@ -294,6 +295,7 @@ class MainActivity : AppCompatActivity() {
             menu.add(Menu.NONE, 2, 2, getString(R.string.tab_accounts)).setIcon(R.drawable.ic_accounts)
             menu.add(Menu.NONE, 3, 3, getString(R.string.tab_bots)).setIcon(R.drawable.ic_bots)
             menu.add(Menu.NONE, 4, 4, getString(R.string.tab_more)).setIcon(R.drawable.ic_more)
+            menu.findItem(vm.activeTabIndex)?.isChecked = true
 
             setOnItemSelectedListener { item ->
                 switchBottomTab(item.itemId)
