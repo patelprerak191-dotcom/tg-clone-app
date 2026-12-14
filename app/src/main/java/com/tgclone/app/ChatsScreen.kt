@@ -118,7 +118,10 @@ class ChatsScreen(
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
         // Account Switcher Pills
-        val accCard = ThemeSystem.card(ctx, pal)
+        val accCard = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ThemeSystem.dp(ctx, 12), ThemeSystem.dp(ctx, 5), ThemeSystem.dp(ctx, 12), ThemeSystem.dp(ctx, 2))
+        }
         val hScroll = HorizontalScrollView(ctx).apply { isHorizontalScrollBarEnabled = false }
         accSwitcherRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         hScroll.addView(accSwitcherRow)
@@ -126,7 +129,10 @@ class ChatsScreen(
         root.addView(accCard)
 
         // Telegram-native folder tabs (synced separately for each account)
-        val folderCard = ThemeSystem.card(ctx, pal)
+        val folderCard = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ThemeSystem.dp(ctx, 12), ThemeSystem.dp(ctx, 2), ThemeSystem.dp(ctx, 12), ThemeSystem.dp(ctx, 3))
+        }
         val folderScroll = HorizontalScrollView(ctx).apply { isHorizontalScrollBarEnabled = false }
         folderSwitcherRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         folderScroll.addView(folderSwitcherRow)
@@ -136,7 +142,10 @@ class ChatsScreen(
         // SECTION A: DIALOGS LIST (RecyclerView + DiffUtil + SwipeRefresh)
         listSection = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
-        val filterCard = ThemeSystem.card(ctx, pal)
+        val filterCard = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ThemeSystem.dp(ctx, 14), ThemeSystem.dp(ctx, 6), ThemeSystem.dp(ctx, 14), ThemeSystem.dp(ctx, 6))
+        }
         val sRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -208,7 +217,8 @@ class ChatsScreen(
         dialogSwipeRefresh = SwipeRefreshLayout(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                ThemeSystem.dp(ctx, 480)
+                0,
+                1f
             )
             setOnRefreshListener { loadDialogs(instantCache = false) }
         }
@@ -217,8 +227,12 @@ class ChatsScreen(
             adapter = dialogAdapter
         }
         dialogSwipeRefresh.addView(dialogRecycler)
-        listSection.addView(dialogSwipeRefresh)
-        root.addView(listSection)
+        listSection.addView(dialogSwipeRefresh, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        root.addView(listSection, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
 
         // SECTION B: CHAT ROOM (Sticky Search + Media Filter Chips + RecyclerView + Composer)
         roomSection = LinearLayout(ctx).apply {
@@ -752,19 +766,29 @@ class ChatsScreen(
             override fun areContentsTheSame(a: ChatDialogItem, b: ChatDialogItem) = a == b
         }
     ) {
-        inner class VH(val root: LinearLayout, val titleTv: TextView, val subTv: TextView, val metaTv: TextView) : RecyclerView.ViewHolder(root)
+        inner class VH(val root: LinearLayout, val avatarTv: TextView, val titleTv: TextView, val subTv: TextView, val metaTv: TextView) : RecyclerView.ViewHolder(root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = ThemeSystem.roundedBg(pal.surface, 14, pal.stroke, ctx)
-                val p = ThemeSystem.dp(ctx, 14)
+                background = ThemeSystem.roundedBg(pal.bg, 0, null, ctx)
+                val p = ThemeSystem.dp(ctx, 10)
                 setPadding(p, p, p, p)
                 layoutParams = RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
                 ).apply { setMargins(0, 0, 0, ThemeSystem.dp(ctx, 8)) }
+            }
+            val avatarTv = TextView(ctx).apply {
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                typeface = Typeface.DEFAULT_BOLD
+                val d = ThemeSystem.dp(ctx, 52)
+                layoutParams = LinearLayout.LayoutParams(d, d).apply {
+                    setMargins(0, 0, ThemeSystem.dp(ctx, 12), 0)
+                }
             }
             val left = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -787,22 +811,25 @@ class ChatsScreen(
             }
             left.addView(tTv)
             left.addView(sTv)
+            row.addView(avatarTv)
             row.addView(left)
             row.addView(mTv)
-            return VH(row, tTv, sTv, mTv)
+            return VH(row, avatarTv, tTv, sTv, mTv)
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = getItem(position)
-            val tag = buildString {
-                append("[${item.type.uppercase()}] ")
-                append(item.title)
-                if (item.restricted) append(" (Protected)")
-                if (item.archived) append(" [Archived]")
+            holder.titleTv.text = item.title + if (item.pinned) "  📌" else ""
+            holder.subTv.text = item.lastMsg.ifBlank { item.username }.ifBlank { item.type.replaceFirstChar { it.uppercase() } }
+            holder.metaTv.text = item.lastTime + if (item.unread > 0) "  •  ${item.unread}" else ""
+            val initials = item.title.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.take(2)
+                .mapNotNull { it.firstOrNull()?.uppercaseChar() }.joinToString("").ifBlank { "•" }
+            holder.avatarTv.text = initials
+            val colors = listOf(0xFF4F8EDC.toInt(), 0xFF8E63C7.toInt(), 0xFF2D9D8F.toInt(), 0xFFE08A45.toInt(), 0xFFCB668A.toInt(), 0xFF6686A8.toInt())
+            holder.avatarTv.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(colors[(item.title.hashCode() and Int.MAX_VALUE) % colors.size])
             }
-            holder.titleTv.text = tag
-            holder.subTv.text = item.lastMsg.ifBlank { item.username }
-            holder.metaTv.text = if (item.unread > 0) "${item.lastTime}\n+${item.unread}" else item.lastTime
             holder.root.setOnClickListener {
                 vm.activeRoomMediaFilter = "all"
                 if (::roomSearchInp.isInitialized) roomSearchInp.setText("")
