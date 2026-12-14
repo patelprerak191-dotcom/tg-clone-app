@@ -507,6 +507,50 @@ def ui_add_monitor(mode: str, range_mode: str, link: str) -> str:
         return make_response(False, "MONITOR_ERROR", str(e))
 
 
+def ui_cancel_process(process_type: str, process_id: str) -> str:
+    kind = (process_type or "").strip().lower()
+    pid = (process_id or "").strip()
+    if kind == "task":
+        task = ENGINE.storage.get_task(pid)
+        if not task:
+            return make_response(False, "NOT_FOUND", "Task not found")
+        if task.get("status") in ("completed", "failed", "cancelled"):
+            return make_response(False, "NOT_ACTIVE", "Task is already finished")
+        task["status"] = "cancelled"
+        ENGINE.storage.upsert_task(task)
+        if ENGINE.clone_engine.active_task_id == pid and ENGINE.clone_engine.current_task and not ENGINE.clone_engine.current_task.done():
+            ENGINE.clone_engine.pause_event.set()
+            ENGINE.loop.call_soon_threadsafe(ENGINE.clone_engine.current_task.cancel)
+        ENGINE._notify_ui("task_updated")
+        return make_response(True, "CANCELLED", "Task permanently cancelled")
+    if kind == "monitor":
+        mon = ENGINE.storage.get_monitor(pid)
+        if not mon:
+            return make_response(False, "NOT_FOUND", "Monitor not found")
+        mon["paused"] = True
+        ENGINE.storage.delete_monitor(pid)
+        ENGINE._notify_ui("monitors_updated")
+        return make_response(True, "CANCELLED", "Monitor stopped and removed")
+    return make_response(False, "INVALID_TYPE", "Unsupported process type")
+
+
+def ui_cancel_all_processes() -> str:
+    count = 0
+    for task in ENGINE.storage.list_tasks(1000):
+        if task.get("status") in ("queued", "running", "paused", "stopped"):
+            task["status"] = "cancelled"
+            ENGINE.storage.upsert_task(task)
+            count += 1
+    for mon in ENGINE.storage.list_monitors():
+        ENGINE.storage.delete_monitor(mon["mkey"])
+        count += 1
+    active = ENGINE.clone_engine.current_task
+    if active and not active.done():
+        ENGINE.clone_engine.pause_event.set()
+        ENGINE.loop.call_soon_threadsafe(active.cancel)
+    ENGINE._notify_ui("processes_cancelled")
+    return make_response(True, "CANCELLED_ALL", "Cancelled " + str(count) + " process(es)")
+
 def ui_monitor_control(mkey: str, action: str) -> str:
     mon = ENGINE.storage.get_monitor(mkey)
     if not mon:
