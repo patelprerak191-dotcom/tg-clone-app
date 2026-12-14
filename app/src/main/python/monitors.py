@@ -174,13 +174,17 @@ class MonitorEngine:
                         async with self.lock:
                             self.busy = True
                             try:
-                                await self._process_one(cur, msg.id)
+                                processed = await self._process_one(cur, msg.id)
                             finally:
                                 self.busy = False
                         cur = self.storage.get_monitor(mkey)
-                        if cur:
+                        if cur and processed:
                             cur["last_msg_id"] = msg.id
                             self.storage.upsert_monitor(cur)
+                        elif not processed:
+                            interrupted = True
+                            self.log_fn(f"Monitor backfill paused at message #{msg.id}; will retry", "WARN")
+                            break
                     if not interrupted:
                         cur = self.storage.get_monitor(mkey)
                         if cur and not cur["paused"]:
@@ -205,11 +209,13 @@ class MonitorEngine:
             async with self.lock:
                 self.busy = True
                 try:
-                    await self._process_one(mon, msg_id)
+                    processed = await self._process_one(mon, msg_id)
                     cur = self.storage.get_monitor(mkey)
-                    if cur:
+                    if cur and processed:
                         cur["last_msg_id"] = msg_id
                         self.storage.upsert_monitor(cur)
+                    elif not processed:
+                        self.log_fn(f"Monitor live message #{msg_id} not completed; backfill will retry", "WARN")
                 finally:
                     self.busy = False
             self.queue.task_done()
