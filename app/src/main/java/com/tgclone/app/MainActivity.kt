@@ -280,6 +280,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(pad, pad, pad, pad)
         }
         contentScroll.addView(contentHost)
+        contentScroll.isFillViewport = true
         rootLayout.addView(contentScroll)
 
         // Bottom Navigation Bar (5 Tabs: Clone | Chats | Accounts | Bots | More)
@@ -329,6 +330,26 @@ class MainActivity : AppCompatActivity() {
                 3 -> botsScreen.build()
                 else -> moreScreen.build()
             }
+        }
+        if (index == 1) {
+            // Chats needs a full-height viewport so its RecyclerViews scroll like Telegram.
+            contentHost.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            screenView.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        } else {
+            contentHost.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            screenView.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
         }
         contentHost.addView(screenView)
         bindAllScreens(snap)
