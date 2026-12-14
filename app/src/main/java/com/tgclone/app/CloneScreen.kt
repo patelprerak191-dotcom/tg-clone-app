@@ -397,5 +397,38 @@ class CloneScreen(
                 }
             }
         }
+        val monitors = d.optJSONArray("monitors") ?: JSONArray()
+        if (monitors.length() > 0) {
+            tasksContainer.addView(TextView(ctx).apply {
+                text = "24/7 Monitor Processes"
+                setTextColor(pal.textPrimary)
+                setPadding(0, ThemeSystem.dp(ctx, 10), 0, ThemeSystem.dp(ctx, 6))
+            })
+            for (i in 0 until monitors.length()) {
+                val m = monitors.getJSONObject(i)
+                val mkey = m.optString("mkey")
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = ThemeSystem.roundedBg(pal.bg, 10, pal.stroke, ctx)
+                    val pad = ThemeSystem.dp(ctx, 10)
+                    setPadding(pad, pad, pad, pad)
+                }
+                row.addView(TextView(ctx).apply {
+                    text = m.optString("source_title") + " -> " + m.optString("dest_title") +
+                        "\nStatus: " + if (m.optBoolean("paused")) "PAUSED" else "RUNNING"
+                    setTextColor(pal.textPrimary)
+                })
+                row.addView(ThemeSystem.primaryButton(ctx, "Cancel Permanently", pal.danger) {
+                    ThemeSystem.confirmAction(ctx, "Cancel This Monitor?", "This 24/7 monitor will be stopped and removed.", "Cancel Permanently") {
+                        scope.launch {
+                            val r = vm.callStateApi("ui_cancel_process", "monitor", mkey)
+                            ThemeSystem.showSnack(tasksContainer, r.optString("message", "Cancelled"))
+                            vm.refreshState()
+                        }
+                    }
+                })
+                tasksContainer.addView(row)
+            }
+        }
     }
 }
