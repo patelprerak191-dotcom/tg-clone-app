@@ -215,7 +215,9 @@ class MonitorEngine:
                         cur["last_msg_id"] = msg_id
                         self.storage.upsert_monitor(cur)
                     elif not processed:
-                        self.log_fn(f"Monitor live message #{msg_id} not completed; backfill will retry", "WARN")
+                        self.log_fn(f"Monitor live message #{msg_id} not completed; retry queued", "WARN")
+                        await asyncio.sleep(5)
+                        self.queue.put_nowait((mkey, msg_id))
                 finally:
                     self.busy = False
             self.queue.task_done()
