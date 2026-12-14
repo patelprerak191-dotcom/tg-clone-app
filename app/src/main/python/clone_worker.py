@@ -19,6 +19,7 @@ from telethon.tl.types import (
 )
 from FastTelethon import download_file, stream_transfer_file
 from chat_api import is_video_msg
+from send_safety import safe_send
 from utils import (
     LINK_PATTERN,
     PUBLIC_LINK_PATTERN,
@@ -170,7 +171,7 @@ class CloneEngine:
             # 1. Fast zero-data cloud copy when same account and no custom rename
             if not is_bot_up and not is_cross_user and not (custom_name or "").strip() and not tpl:
                 try:
-                    await reader_cli.send_file(dest_id, fresh.media, caption=clean_caption, reply_to=reply_to_id)
+                    await safe_send(reader_cli, "send_file", dest_id, fresh.media, caption=clean_caption, reply_to=reply_to_id)
                     sz = int(getattr(getattr(fresh, "file", None), "size", 0) or 0)
                     self.storage.mark_media_seen(get_media_uid(fresh), str(source_id))
                     self.storage.record_transfer_stat(sz)
@@ -183,7 +184,7 @@ class CloneEngine:
             status_msg = None
             try:
                 try:
-                    status_msg = await uploader.send_message(dest_id, f"RAM Streaming {label}...", reply_to=reply_to_id)
+                    status_msg = await safe_send(uploader, "send_message", dest_id, f"RAM Streaming {label}...", reply_to=reply_to_id)
                 except Exception:
                     status_msg = None
 
@@ -252,13 +253,13 @@ class CloneEngine:
                         progress_callback=cb,
                         safe_mode=self.is_safe_mode(),
                     )
-                    await uploader.send_file(dest_id, up, **send_kwargs)
+                    await safe_send(uploader, "send_file", dest_id, up, **send_kwargs)
                 else:
                     pbuf = io.BytesIO()
                     await reader_cli.download_media(fresh, file=pbuf)
                     pbuf.seek(0)
                     pbuf.name = upload_name
-                    await uploader.send_file(dest_id, pbuf, **send_kwargs)
+                    await safe_send(uploader, "send_file", dest_id, pbuf, **send_kwargs)
 
                 self.storage.mark_media_seen(get_media_uid(fresh), str(source_id))
                 self.storage.record_transfer_stat(sz)
@@ -272,7 +273,7 @@ class CloneEngine:
                         pass
 
         elif fresh.text and clean_caption:
-            await uploader.send_message(dest_id, clean_caption, reply_to=reply_to_id)
+            await safe_send(uploader, "send_message", dest_id, clean_caption, reply_to=reply_to_id)
             return "text", 0
 
         return "empty", 0
