@@ -131,6 +131,7 @@ class MonitorEngine:
                     await asyncio.sleep(2)
                 return True
             except FloodWaitError as fw:
+                retries += 1
                 await asyncio.sleep(fw.seconds + 5)
             except Exception as e:
                 ws = get_flood_wait_seconds(e)
