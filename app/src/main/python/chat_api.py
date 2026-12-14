@@ -39,20 +39,20 @@ class ChatBrowserApi:
         self._preload_running = False
 
     async def get_dialog_folders(self, cli) -> list:
-        \"\"\"Read Telegram-native chat folders for the currently selected account.\"\"\"
+        """Read Telegram-native chat folders for the currently selected account."""
         try:
             filters = await cli(GetDialogFiltersRequest())
         except Exception as exc:
-            self.log_fn(f\"Could not sync Telegram folders: {exc}\", \"WARN\")
+            self.log_fn(f"Could not sync Telegram folders: {exc}", "WARN")
             return []
-        out = [{\"id\": 0, \"title\": \"All Chats\", \"is_default\": True}]
+        out = [{"id": 0, "title": "All Chats", "is_default": True}]
         for item in filters or []:
-            fid = getattr(item, \"id\", None)
+            fid = getattr(item, "id", None)
             if fid is None:
                 continue
-            title_obj = getattr(item, \"title\", None)
-            title = getattr(title_obj, \"text\", None) or str(title_obj or f\"Folder {fid}\")
-            out.append({\"id\": int(fid), \"title\": title, \"is_default\": False})
+            title_obj = getattr(item, "title", None)
+            title = getattr(title_obj, "text", None) or str(title_obj or f"Folder {fid}")
+            out.append({"id": int(fid), "title": title, "is_default": False})
         return out
 
     async def fetch_all_dialogs(self, cli, resolved_id: str) -> list:
