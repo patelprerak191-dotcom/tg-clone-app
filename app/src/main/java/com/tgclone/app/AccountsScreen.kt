@@ -57,8 +57,8 @@ class AccountsScreen(
                 ctx,
                 pal,
                 "Add Telegram Account",
-                "API ID & Hash (my.telegram.org)",
-                "Log in at https://my.telegram.org -> API development tools to obtain your personal API ID and API Hash for reliable, compliant MTProto access."
+                "Phone Number + Telegram OTP",
+                "Telegram API credentials are securely bundled in this app build. Add an account using only your phone number and Telegram verification code."
             )
         )
 
@@ -69,8 +69,6 @@ class AccountsScreen(
         }
         addCard.addView(countrySpinner)
 
-        val apiIdInp = ThemeSystem.inputField(ctx, pal, "API ID from my.telegram.org (Optional if built-in)", InputType.TYPE_CLASS_NUMBER)
-        val apiHashInp = ThemeSystem.inputField(ctx, pal, "API Hash from my.telegram.org (Optional if built-in)")
         val phoneInp = ThemeSystem.inputField(ctx, pal, "Phone Number (e.g. 9876543210)", InputType.TYPE_CLASS_PHONE)
         val otpInp = ThemeSystem.inputField(ctx, pal, "OTP Code", InputType.TYPE_CLASS_NUMBER).apply { visibility = View.GONE }
         val twoFaInp = ThemeSystem.inputField(
@@ -88,7 +86,7 @@ class AccountsScreen(
             val rawPh = phoneInp.text.toString().trim()
             val fullPhone = if (rawPh.startsWith("+")) rawPh else "$prefix$rawPh"
             scope.launch {
-                val res = vm.callStateApi("ui_send_code", fullPhone, apiIdInp.text.toString(), apiHashInp.text.toString())
+                val res = vm.callStateApi("ui_send_code", fullPhone)
                 ThemeSystem.showSnack(addCard, res.optString("message", "Done"))
                 if (res.optBoolean("ok")) {
                     otpInp.visibility = View.VISIBLE
@@ -133,8 +131,6 @@ class AccountsScreen(
             }
         }.apply { visibility = View.GONE }
 
-        addCard.addView(apiIdInp)
-        addCard.addView(apiHashInp)
         addCard.addView(phoneInp)
         addCard.addView(sendOtpBtn)
         addCard.addView(otpInp)
