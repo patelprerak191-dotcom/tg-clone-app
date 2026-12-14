@@ -51,7 +51,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerStatusChip: TextView
     private lateinit var expiryReminderBanner: TextView
-    private lateinit var contentScroll: ScrollView
     private lateinit var contentHost: FrameLayout
     private lateinit var bottomNav: BottomNavigationView
 
@@ -272,16 +271,15 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        contentScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
+        // Telegram-style full-screen content host. Do not wrap RecyclerViews in a ScrollView:
+        // nested scrolling caused clipped chat history and manual paging behavior.
         contentHost = FrameLayout(this).apply {
-            val pad = ThemeSystem.dp(this@MainActivity, 16)
-            setPadding(pad, pad, pad, pad)
+            setBackgroundColor(pal.bg)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
         }
-        contentScroll.addView(contentHost)
-        contentScroll.isFillViewport = true
-        rootLayout.addView(contentScroll)
+        rootLayout.addView(contentHost)
 
         // Bottom Navigation Bar (5 Tabs: Clone | Chats | Accounts | Bots | More)
         bottomNav = BottomNavigationView(this).apply {
@@ -331,26 +329,12 @@ class MainActivity : AppCompatActivity() {
                 else -> moreScreen.build()
             }
         }
-        if (index == 1) {
-            // Chats needs a full-height viewport so its RecyclerViews scroll like Telegram.
-            contentHost.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            screenView.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        } else {
-            contentHost.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-            screenView.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
+        val pad = if (index == 1) 0 else ThemeSystem.dp(this, 14)
+        contentHost.setPadding(pad, pad, pad, pad)
+        screenView.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
         contentHost.addView(screenView)
         bindAllScreens(snap)
     }
