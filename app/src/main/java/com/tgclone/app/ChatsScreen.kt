@@ -467,8 +467,7 @@ class ChatsScreen(
                     val items = parseDialogs(cArr)
                     cachedDialogs = items
                     applyFolderSelection()
-                    dialogAdapter.submitList(items)
-                    dialogCountTv.text = "${items.size} Chats (Cached • Syncing live...)"
+                    dialogCountTv.text = "${visibleDialogs().size} Chats (Cached • Syncing live...)"
                 }
             }
             val liveRes = vm.callChatApi("ui_chat_get_dialogs", acc, f, q, "false")
@@ -526,7 +525,6 @@ class ChatsScreen(
     }
 
     private fun applyFolderSelection() {
-        if (!::dialogAdapter.isInitialized) return
         val visible = visibleDialogs()
         dialogAdapter.submitList(visible)
         if (::dialogCountTv.isInitialized) dialogCountTv.text = "${visible.size} Chats • Telegram folder"
