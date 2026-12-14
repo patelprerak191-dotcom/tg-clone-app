@@ -92,6 +92,9 @@ class ChatsScreen(
     private var lastAccSig = ""
     private var loadedInitial = false
     private var oldestMsgId = 0
+    private var isLoadingOlder = false
+    private var hasMoreOlder = true
+    private var roomRequestToken = 0
     private var replyToId = 0
     private var currentMessages = mutableListOf<ChatMsgItem>()
     private var cachedDialogs = listOf<ChatDialogItem>()
@@ -323,15 +326,8 @@ class ChatsScreen(
         headerCard.addView(mFilterRow)
 
         val navBarRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        navBarRow.addView(ThemeSystem.chipButton(ctx, "Load Older", pal.surfaceElevated, pal.textPrimary, 1f, 6) {
-            if (oldestMsgId > 0) {
-                openRoom(vm.activeOpenChatId, vm.activeOpenChatTitle, loadOlder = true, topicId = vm.activeTopicId)
-            }
-        })
         navBarRow.addView(ThemeSystem.chipButton(ctx, "Jump Latest", pal.accent, Color.WHITE, 1f, 0) {
-            if (currentMessages.isNotEmpty()) {
-                msgRecycler.scrollToPosition(currentMessages.size - 1)
-            }
+            if (currentMessages.isNotEmpty()) msgRecycler.smoothScrollToPosition(currentMessages.size - 1)
         })
         headerCard.addView(navBarRow)
 
@@ -348,10 +344,23 @@ class ChatsScreen(
             adapter = msgAdapter
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                ThemeSystem.dp(ctx, 430)
+                0,
+                1f
             )
         }
         roomSection.addView(msgRecycler)
+        msgRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                super.onScrolled(recyclerView, dx, dy)
+                val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+                // Telegram-style history loading: fetch the next older page automatically.
+                if (dy < 0 && lm.findFirstVisibleItemPosition() <= 2 &&
+                    !isLoadingOlder && hasMoreOlder && oldestMsgId > 0
+                ) {
+                    openRoom(vm.activeOpenChatId, vm.activeOpenChatTitle, loadOlder = true, topicId = vm.activeTopicId)
+                }
+            }
+        })
 
         // Bottom Composer
         val compCard = ThemeSystem.card(ctx, pal)
@@ -551,6 +560,7 @@ class ChatsScreen(
     }
 
     fun openRoom(chatId: String, chatTitle: String, loadOlder: Boolean, topicId: Int = 0) {
+        if (loadOlder && (isLoadingOlder || !hasMoreOlder || oldestMsgId <= 0)) return
         vm.activeOpenChatId = chatId
         vm.activeOpenChatTitle = chatTitle
         vm.activeTopicId = topicId
@@ -559,7 +569,18 @@ class ChatsScreen(
         roomSection.visibility = View.VISIBLE
 
         val offset = if (loadOlder) oldestMsgId else 0
-        if (!loadOlder) {
+        val requestToken = if (loadOlder) roomRequestToken else ++roomRequestToken
+        val layoutManager = msgRecycler.layoutManager as? LinearLayoutManager
+        val anchorPosition = if (loadOlder) layoutManager?.findFirstVisibleItemPosition() ?: 0 else 0
+        val anchorTop = if (loadOlder && anchorPosition >= 0) {
+            layoutManager?.findViewByPosition(anchorPosition)?.top ?: 0
+        } else 0
+        if (loadOlder) {
+            isLoadingOlder = true
+            roomCountTv.text = "Loading older messages..."
+        } else {
+            isLoadingOlder = false
+            hasMoreOlder = true
             oldestMsgId = 0
             currentMessages.clear()
             msgAdapter.submitList(emptyList())
@@ -570,7 +591,9 @@ class ChatsScreen(
 
         scope.launch {
             val res = vm.callChatApi("ui_chat_get_messages", vm.activeChatAccId, chatId, offset, topicId, mFilter, rQuery, 45)
+            if (requestToken != roomRequestToken) return@launch
             if (!res.optBoolean("ok")) {
+                if (loadOlder) isLoadingOlder = false
                 roomCountTv.text = res.optString("message", "Error")
                 return@launch
             }
@@ -641,19 +664,28 @@ class ChatsScreen(
                 )
             }
 
-            if (parsed.isNotEmpty()) {
-                val first = parsed.first().id
-                if (oldestMsgId == 0 || first < oldestMsgId) oldestMsgId = first
-            }
-
             if (loadOlder) {
-                currentMessages.addAll(0, parsed)
+                val existingIds = currentMessages.asSequence().map { it.id }.toHashSet()
+                val uniqueOlder = parsed.filterNot { it.id in existingIds }
+                if (uniqueOlder.isNotEmpty()) {
+                    currentMessages.addAll(0, uniqueOlder)
+                    oldestMsgId = minOf(oldestMsgId, uniqueOlder.first().id)
+                }
+                hasMoreOlder = parsed.size >= 45
+                isLoadingOlder = false
             } else {
-                currentMessages = parsed
+                currentMessages = parsed.distinctBy { it.id }.toMutableList()
+                oldestMsgId = currentMessages.firstOrNull()?.id ?: 0
+                hasMoreOlder = parsed.size >= 45
             }
-            roomCountTv.text = "Showing ${currentMessages.size} messages ($mFilter)"
+            roomCountTv.text = "Showing ${currentMessages.size} messages ($mFilter)" +
+                if (hasMoreOlder) " • Scroll up for older" else " • Beginning reached"
             msgAdapter.submitList(currentMessages.toList()) {
-                if (!loadOlder && currentMessages.isNotEmpty()) {
+                if (loadOlder && currentMessages.isNotEmpty()) {
+                    val safePosition = anchorPosition.coerceIn(0, currentMessages.lastIndex)
+                    (msgRecycler.layoutManager as? LinearLayoutManager)
+                        ?.scrollToPositionWithOffset(safePosition + parsed.size, anchorTop)
+                } else if (currentMessages.isNotEmpty()) {
                     msgRecycler.scrollToPosition(currentMessages.size - 1)
                 }
             }
