@@ -49,7 +49,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), En
     private val _state = MutableStateFlow(UiStateSnapshot())
     val state: StateFlow<UiStateSnapshot> = _state.asStateFlow()
 
-    var activeTabIndex: Int = 0
+    var activeTabIndex: Int = 1 // Open directly to Telegram-style Chats on app launch
     var activeChatAccId: String = ""
     var activeChatFilter: String = "all"
     var activeChatFolderId: Int = 0
