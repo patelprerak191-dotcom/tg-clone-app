@@ -41,7 +41,9 @@ class ChatBrowserApi:
     async def get_dialog_folders(self, cli) -> list:
         """Read Telegram-native chat folders for the currently selected account."""
         try:
-            filters = await cli(GetDialogFiltersRequest())
+            response = await cli(GetDialogFiltersRequest())
+            # Telegram returns messages.DialogFilters, whose entries live in .filters.
+            filters = getattr(response, "filters", response)
         except Exception as exc:
             self.log_fn(f"Could not sync Telegram folders: {exc}", "WARN")
             return []
@@ -59,8 +61,10 @@ class ChatBrowserApi:
         out = []
         by_id = {}
         native_folders = await self.get_dialog_folders(cli)
-        folder_specs = [(0, False)] + [(1, True)] + [
-            (int(f["id"]), False) for f in native_folders if int(f["id"]) > 1
+        # Fetch every dialog once for the All Chats view, then fetch each
+        # Telegram folder to build exact folder membership. Folder 1 is Archive.
+        folder_specs = [(None, False), (1, True)] + [
+            (int(f["id"]), False) for f in native_folders if int(f["id"]) not in (0, 1)
         ]
 
         async def _collect(folder_id: int, is_arch: bool):
@@ -69,8 +73,11 @@ class ChatBrowserApi:
                     cid_s = str(d.id)
                     if cid_s in by_id:
                         existing = by_id[cid_s]
-                        if folder_id not in existing["folder_ids"]:
-                            existing["folder_ids"].append(folder_id)
+                        membership_id = 0 if folder_id is None else folder_id
+                        if membership_id not in existing["folder_ids"]:
+                            existing["folder_ids"].append(membership_id)
+                        if is_arch:
+                            existing["archived"] = True
                         continue
                     ctype, is_forum = classify_entity(d.entity, d.is_channel, d.is_group)
                     last_txt = ""
@@ -95,12 +102,12 @@ class ChatBrowserApi:
                     out.append(
                         {
                             "id": cid_s,
-                            "folder_ids": [folder_id],
+                            "folder_ids": [0 if folder_id is None else folder_id],
                             "title": (d.name or cid_s).strip(),
                             "username": getattr(d.entity, "username", None) or "",
                             "type": ctype,
                             "is_forum": is_forum,
-                            "archived": is_arch,
+                            "archived": is_arch or bool(getattr(d, "archived", False)),
                             "pinned": bool(getattr(d, "pinned", False)),
                             "unread": int(getattr(d, "unread_count", 0) or 0),
                             "last_msg": last_txt,
