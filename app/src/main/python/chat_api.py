@@ -1,4 +1,5 @@
 import os
+from send_safety import safe_send
 import re
 from telethon.tl.functions.channels import GetForumTopicsRequest, JoinChannelRequest, LeaveChannelRequest
 from telethon.tl.functions.messages import UpdatePinnedMessageRequest
@@ -384,7 +385,7 @@ class ChatBrowserApi:
             raise RuntimeError("Account not connected")
         cid = int(str(chat_id).strip())
         r_id = int(reply_to_id or 0) or None
-        await cli.send_message(cid, text.strip(), reply_to=r_id)
+        await safe_send(cli, "send_message", cid, text.strip(), reply_to=r_id)
 
     async def send_file(self, acc_id: str, chat_id: str, file_path: str, caption: str = "", reply_to_id: int = 0, progress_cb=None):
         if not file_path or not os.path.exists(file_path):
@@ -395,7 +396,7 @@ class ChatBrowserApi:
         cid = int(str(chat_id).strip())
         r_id = int(reply_to_id or 0) or None
         fname = os.path.basename(file_path)
-        await cli.send_file(
+        await safe_send(cli, "send_file",
             cid,
             file_path,
             caption=(caption or "").strip(),
