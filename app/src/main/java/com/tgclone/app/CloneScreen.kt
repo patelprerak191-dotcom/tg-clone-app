@@ -303,6 +303,15 @@ class CloneScreen(
         // 5. Task Queue & History (with Retry Only Failed)
         val queueCard = ThemeSystem.card(ctx, pal)
         queueCard.addView(ThemeSystem.titleWithHelp(ctx, pal, "Task Queue & History"))
+        queueCard.addView(ThemeSystem.primaryButton(ctx, "Cancel All Processes", pal.danger) {
+            ThemeSystem.confirmAction(ctx, "Cancel All Processes?", "All active clone tasks and 24/7 monitors will be cancelled.", "Cancel All") {
+                scope.launch {
+                    val r = vm.callStateApi("ui_cancel_all_processes")
+                    ThemeSystem.showSnack(root, r.optString("message", "Cancelled"))
+                    vm.refreshState()
+                }
+            }
+        })
         tasksContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         queueCard.addView(tasksContainer)
         root.addView(queueCard)
@@ -364,6 +373,17 @@ class CloneScreen(
                         setTextColor(pal.textPrimary)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     })
+                    if (st == "running" || st == "queued" || st == "paused" || st == "stopped") {
+                        row.addView(ThemeSystem.primaryButton(ctx, "Cancel Permanently", pal.danger) {
+                            ThemeSystem.confirmAction(ctx, "Cancel This Task?", "This task will be permanently cancelled and will not auto-resume.", "Cancel Permanently") {
+                                scope.launch {
+                                    val r = vm.callStateApi("ui_cancel_process", "task", tid)
+                                    ThemeSystem.showSnack(tasksContainer, r.optString("message", "Cancelled"))
+                                    vm.refreshState()
+                                }
+                            }
+                        })
+                    }
                     if (failedArr.length() > 0) {
                         row.addView(ThemeSystem.primaryButton(ctx, "Retry Only Failed (${failedArr.length()})", pal.warning) {
                             scope.launch {
