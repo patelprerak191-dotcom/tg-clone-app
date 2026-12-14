@@ -181,19 +181,12 @@ class OnboardingView(
             typeface = Typeface.DEFAULT_BOLD
         })
         card.addView(TextView(ctx).apply {
-            text = "Enter your my.telegram.org API credentials (if not built in) and your phone number with country code."
+            text = "Enter your phone number with country code. Telegram verification will be sent to your Telegram app."
             setTextColor(pal.textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, ThemeSystem.dp(ctx, 4), 0, ThemeSystem.dp(ctx, 10))
         })
 
-        val needsApi = !vm.state.value.hasApi
-        val apiIdInp = ThemeSystem.inputField(ctx, pal, "API ID from my.telegram.org (numbers)", InputType.TYPE_CLASS_NUMBER).apply {
-            visibility = if (needsApi) View.VISIBLE else View.GONE
-        }
-        val apiHashInp = ThemeSystem.inputField(ctx, pal, "API Hash (32-char hex)", InputType.TYPE_CLASS_TEXT).apply {
-            visibility = if (needsApi) View.VISIBLE else View.GONE
-        }
         val phoneInp = ThemeSystem.inputField(ctx, pal, "Phone Number (+919876543210)", InputType.TYPE_CLASS_PHONE)
         val otpInp = ThemeSystem.inputField(ctx, pal, "5-Digit OTP Code", InputType.TYPE_CLASS_NUMBER).apply {
             visibility = View.GONE
@@ -219,20 +212,14 @@ class OnboardingView(
         val sendBtn = ThemeSystem.primaryButton(ctx, "Send Verification Code", pal.primary) {
             errTv.visibility = View.GONE
             val ph = phoneInp.text.toString().trim()
-            val aid = apiIdInp.text.toString().trim()
-            val ahash = apiHashInp.text.toString().trim()
             scope.launch {
-                val res = vm.callStateApi("ui_send_code", ph, aid, ahash)
+                val res = vm.callStateApi("ui_send_code", ph)
                 if (res.optBoolean("ok")) {
                     otpInp.visibility = View.VISIBLE
                     verifyOtpBtn.visibility = View.VISIBLE
                     wrongNumBtn.visibility = View.VISIBLE
                     ThemeSystem.showSnack(card, res.optString("message", "OTP sent"))
                 } else {
-                    if (res.optJSONObject("data")?.optBoolean("need_api") == true) {
-                        apiIdInp.visibility = View.VISIBLE
-                        apiHashInp.visibility = View.VISIBLE
-                    }
                     errTv.text = res.optString("message", "Could not send code")
                     errTv.visibility = View.VISIBLE
                 }
@@ -283,8 +270,6 @@ class OnboardingView(
             wrongNumBtn.visibility = View.GONE
         }.apply { visibility = View.GONE }
 
-        card.addView(apiIdInp)
-        card.addView(apiHashInp)
         card.addView(phoneInp)
         card.addView(errTv)
         card.addView(sendBtn)
