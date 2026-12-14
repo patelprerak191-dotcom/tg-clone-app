@@ -1,7 +1,7 @@
 import os
 import re
 from telethon.tl.functions.channels import GetForumTopicsRequest, JoinChannelRequest, LeaveChannelRequest
-from telethon.tl.functions.messages import UpdatePinnedMessageRequest
+from telethon.tl.functions.messages import UpdatePinnedMessageRequest, GetDialogFiltersRequest
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.types import (
     MessageMediaWebPage,
@@ -38,17 +38,40 @@ class ChatBrowserApi:
         self.log_fn = log_fn
         self._preload_running = False
 
+    async def get_dialog_folders(self, cli) -> list:
+        \"\"\"Read Telegram-native chat folders for the currently selected account.\"\"\"
+        try:
+            filters = await cli(GetDialogFiltersRequest())
+        except Exception as exc:
+            self.log_fn(f\"Could not sync Telegram folders: {exc}\", \"WARN\")
+            return []
+        out = [{\"id\": 0, \"title\": \"All Chats\", \"is_default\": True}]
+        for item in filters or []:
+            fid = getattr(item, \"id\", None)
+            if fid is None:
+                continue
+            title_obj = getattr(item, \"title\", None)
+            title = getattr(title_obj, \"text\", None) or str(title_obj or f\"Folder {fid}\")
+            out.append({\"id\": int(fid), \"title\": title, \"is_default\": False})
+        return out
+
     async def fetch_all_dialogs(self, cli, resolved_id: str) -> list:
         out = []
-        seen = set()
+        by_id = {}
+        native_folders = await self.get_dialog_folders(cli)
+        folder_specs = [(0, False)] + [(1, True)] + [
+            (int(f["id"]), False) for f in native_folders if int(f["id"]) > 1
+        ]
 
         async def _collect(folder_id: int, is_arch: bool):
             try:
                 async for d in cli.iter_dialogs(limit=None, folder=folder_id):
                     cid_s = str(d.id)
-                    if cid_s in seen:
+                    if cid_s in by_id:
+                        existing = by_id[cid_s]
+                        if folder_id not in existing["folder_ids"]:
+                            existing["folder_ids"].append(folder_id)
                         continue
-                    seen.add(cid_s)
                     ctype, is_forum = classify_entity(d.entity, d.is_channel, d.is_group)
                     last_txt = ""
                     last_time = ""
@@ -72,6 +95,7 @@ class ChatBrowserApi:
                     out.append(
                         {
                             "id": cid_s,
+                            "folder_ids": [folder_id],
                             "title": (d.name or cid_s).strip(),
                             "username": getattr(d.entity, "username", None) or "",
                             "type": ctype,
@@ -84,11 +108,12 @@ class ChatBrowserApi:
                             "restricted": bool(getattr(d.entity, "noforwards", False)),
                         }
                     )
-            except Exception:
-                pass
+                    by_id[cid_s] = out[-1]
+            except Exception as exc:
+                self.log_fn(f"Folder {folder_id} sync skipped: {exc}", "WARN")
 
-        await _collect(0, False)
-        await _collect(1, True)
+        for folder_id, is_arch in folder_specs:
+            await _collect(folder_id, is_arch)
         self.storage.save_cached_dialogs(resolved_id, out)
         return out
 
@@ -140,6 +165,7 @@ class ChatBrowserApi:
                 "acc_id": tid,
                 "from_cache": True,
                 "total_count": len(cached),
+                "folders": [{ "id": 0, "title": "All Chats", "is_default": True }],
                 "stream_port": self.stream_srv.port,
                 "stream_token": self.stream_srv.auth_token,
                 "chats": _filter(cached),
@@ -150,6 +176,7 @@ class ChatBrowserApi:
             raise RuntimeError("Connect a Telegram account first")
 
         all_items = await self.fetch_all_dialogs(cli, rid)
+        folders = await self.get_dialog_folders(cli)
         filtered = _filter(all_items)
         seen = {x["id"] for x in filtered}
 
@@ -196,6 +223,7 @@ class ChatBrowserApi:
             "acc_id": rid,
             "from_cache": False,
             "total_count": len(all_items),
+            "folders": folders,
             "stream_port": self.stream_srv.port,
             "stream_token": self.stream_srv.auth_token,
             "chats": filtered,
