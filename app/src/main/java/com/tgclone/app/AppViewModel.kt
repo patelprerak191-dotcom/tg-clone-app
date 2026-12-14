@@ -52,6 +52,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), En
     var activeTabIndex: Int = 0
     var activeChatAccId: String = ""
     var activeChatFilter: String = "all"
+    var activeChatFolderId: Int = 0
     var activeOpenChatId: String = ""
     var activeOpenChatTitle: String = ""
     var activeTopicId: Int = 0
