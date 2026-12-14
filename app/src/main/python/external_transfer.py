@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from send_safety import safe_send
 import re
 import time
 import urllib.parse
@@ -135,7 +136,7 @@ class ExternalUrlTransfer:
                 progress_callback=cb,
                 safe_mode=self.clone_engine.is_safe_mode(),
             )
-            await uploader.send_file(dest_id, up, caption=cap, reply_to=dest_topic, supports_streaming=True, attributes=attrs)
+            await safe_send(uploader, "send_file", dest_id, up, caption=cap, reply_to=dest_topic, supports_streaming=True, attributes=attrs)
             self.storage.record_transfer_stat(total_size)
         else:
             os.makedirs(self.temp_dir, exist_ok=True)
