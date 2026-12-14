@@ -177,6 +177,8 @@ class CloneEngine:
                     self.storage.record_transfer_stat(sz)
                     self.progress_fn(100, f"Cloud Copied {label}")
                     return "cloud", sz
+                except FloodWaitError:
+                    raise
                 except Exception:
                     pass
 
