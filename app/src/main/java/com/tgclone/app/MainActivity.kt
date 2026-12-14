@@ -337,7 +337,20 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         )
-        contentHost.addView(screenView)
+        if (index == 1) {
+            // Chats owns its RecyclerView scrolling; never nest it inside a ScrollView.
+            contentHost.addView(screenView)
+        } else {
+            // Keep the existing scrolling behavior for long utility/settings screens.
+            val screenScroll = ScrollView(this).apply {
+                isFillViewport = true
+                addView(screenView)
+            }
+            contentHost.addView(screenScroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
         bindAllScreens(snap)
     }
 
