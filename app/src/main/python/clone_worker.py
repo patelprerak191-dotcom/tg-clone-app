@@ -522,7 +522,7 @@ class CloneEngine:
     async def _execute_task(self, task_id: str):
         self.pause_event.set()
         task = self.storage.get_task(task_id)
-        if not task:
+        if not task or task.get("status") == "cancelled":
             return
         if not await self.session_mgr.ensure_user_connected():
             task["status"] = "paused"
@@ -561,6 +561,10 @@ class CloneEngine:
 
         try:
             async for msg in _msg_iter():
+                latest = self.storage.get_task(task_id)
+                if not latest or latest.get("status") == "cancelled":
+                    task["status"] = "cancelled"
+                    break
                 if not self.license_mgr.is_licensed():
                     task["status"] = "paused"
                     self.storage.upsert_task(task)
@@ -651,9 +655,10 @@ class CloneEngine:
                 self.log_fn(f"Clone completed ({copied}/{total}) -> {dest_title}", "INFO")
                 self.notify_ui_fn("task_completed")
         except asyncio.CancelledError:
-            task["status"] = "stopped"
+            latest = self.storage.get_task(task_id) or task
+            task["status"] = "cancelled" if latest.get("status") == "cancelled" else "stopped"
             self.storage.upsert_task(task)
-            self.log_fn(f"Task stopped at {copied}/{total} (checkpoint saved)", "WARN")
+            self.log_fn("Task " + task["status"] + " at " + str(copied) + "/" + str(total) + " (checkpoint saved)", "WARN")
             self.notify_ui_fn("task_updated")
         except Exception as e:
             task["status"] = "failed"
