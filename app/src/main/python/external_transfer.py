@@ -153,7 +153,7 @@ class ExternalUrlTransfer:
                 resp.close()
                 with open(tmp_path, "rb") as rf:
                     up = await upload_file(uploader, rf, name=final_name, safe_mode=self.clone_engine.is_safe_mode())
-                await uploader.send_file(dest_id, up, caption=cap, reply_to=dest_topic, supports_streaming=True, attributes=attrs)
+                await safe_send(uploader, "send_file", dest_id, up, caption=cap, reply_to=dest_topic, supports_streaming=True, attributes=attrs)
                 self.storage.record_transfer_stat(written)
             finally:
                 if os.path.exists(tmp_path):
