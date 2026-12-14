@@ -36,7 +36,8 @@ data class ChatDialogItem(
     val unread: Int,
     val lastMsg: String,
     val lastTime: String,
-    val restricted: Boolean
+    val restricted: Boolean,
+    val folderIds: List<Int> = emptyList()
 )
 
 data class ChatMsgItem(
@@ -68,6 +69,7 @@ class ChatsScreen(
     private val onRequestFilePick: () -> Unit
 ) {
     private lateinit var accSwitcherRow: LinearLayout
+    private lateinit var folderSwitcherRow: LinearLayout
     private lateinit var listSection: LinearLayout
     private lateinit var roomSection: LinearLayout
     private lateinit var dialogSwipeRefresh: SwipeRefreshLayout
@@ -93,6 +95,7 @@ class ChatsScreen(
     private var replyToId = 0
     private var currentMessages = mutableListOf<ChatMsgItem>()
     private var cachedDialogs = listOf<ChatDialogItem>()
+    private var cachedFolders = listOf<Pair<Int, String>>()
 
     private val dialogAdapter = DialogListAdapter()
     private val msgAdapter = MessageListAdapter()
@@ -118,6 +121,14 @@ class ChatsScreen(
         hScroll.addView(accSwitcherRow)
         accCard.addView(hScroll)
         root.addView(accCard)
+
+        // Telegram-native folder tabs (synced separately for each account)
+        val folderCard = ThemeSystem.card(ctx, pal)
+        val folderScroll = HorizontalScrollView(ctx).apply { isHorizontalScrollBarEnabled = false }
+        folderSwitcherRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        folderScroll.addView(folderSwitcherRow)
+        folderCard.addView(folderScroll)
+        root.addView(folderCard)
 
         // SECTION A: DIALOGS LIST (RecyclerView + DiffUtil + SwipeRefresh)
         listSection = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -426,6 +437,7 @@ class ChatsScreen(
                         ).apply { setMargins(0, 0, ThemeSystem.dp(ctx, 8), 0) }
                         setOnClickListener {
                             vm.activeChatAccId = aid
+                            vm.activeChatFolderId = 0
                             lastAccSig = ""
                             exitChatRoomToList()
                             loadDialogs(instantCache = true)
@@ -454,6 +466,7 @@ class ChatsScreen(
                 if (cArr.length() > 0) {
                     val items = parseDialogs(cArr)
                     cachedDialogs = items
+                    applyFolderSelection()
                     dialogAdapter.submitList(items)
                     dialogCountTv.text = "${items.size} Chats (Cached • Syncing live...)"
                 }
@@ -465,8 +478,16 @@ class ChatsScreen(
                 val arr = data.optJSONArray("chats") ?: JSONArray()
                 val items = parseDialogs(arr)
                 cachedDialogs = items
-                dialogAdapter.submitList(items)
-                dialogCountTv.text = "${items.size} Joined Channels & Chats"
+                val folderArr = data.optJSONArray("folders") ?: JSONArray()
+                cachedFolders = buildList {
+                    for (i in 0 until folderArr.length()) {
+                        val f = folderArr.optJSONObject(i) ?: continue
+                        add(f.optInt("id") to f.optString("title", "Folder"))
+                    }
+                }.ifEmpty { listOf(0 to "All Chats") }
+                renderFolderTabs()
+                applyFolderSelection()
+                dialogCountTv.text = "${visibleDialogs().size} Chats • Telegram folders synced"
             } else {
                 dialogCountTv.text = liveRes.optString("message", "Could not load chats")
             }
@@ -489,11 +510,46 @@ class ChatsScreen(
                     unread = o.optInt("unread"),
                     lastMsg = o.optString("last_msg"),
                     lastTime = o.optString("last_time"),
-                    restricted = o.optBoolean("restricted")
+                    restricted = o.optBoolean("restricted"),
+                    folderIds = o.optJSONArray("folder_ids")?.let { ids ->
+                        (0 until ids.length()).mapNotNull { idx -> if (ids.isNull(idx)) null else ids.optInt(idx) }
+                    } ?: emptyList()
                 )
             )
         }
         return list
+    }
+
+    private fun visibleDialogs(): List<ChatDialogItem> {
+        val selected = vm.activeChatFolderId
+        return if (selected == 0) cachedDialogs else cachedDialogs.filter { selected in it.folderIds }
+    }
+
+    private fun applyFolderSelection() {
+        if (!::dialogAdapter.isInitialized) return
+        val visible = visibleDialogs()
+        dialogAdapter.submitList(visible)
+        if (::dialogCountTv.isInitialized) dialogCountTv.text = "${visible.size} Chats • Telegram folder"
+    }
+
+    private fun renderFolderTabs() {
+        if (!::folderSwitcherRow.isInitialized) return
+        folderSwitcherRow.removeAllViews()
+        for ((folderId, title) in cachedFolders) {
+            folderSwitcherRow.addView(ThemeSystem.chipButton(
+                ctx, title,
+                if (folderId == vm.activeChatFolderId) pal.primary else pal.surfaceElevated,
+                Color.WHITE, 1f, 5
+            ) {
+                vm.activeChatFolderId = folderId
+                for (i in 0 until folderSwitcherRow.childCount) {
+                    val child = folderSwitcherRow.getChildAt(i) as? Button ?: continue
+                    val active = cachedFolders.getOrNull(i)?.first == folderId
+                    child.background = ThemeSystem.roundedBg(if (active) pal.primary else pal.surfaceElevated, 12, null, ctx)
+                }
+                applyFolderSelection()
+            })
+        }
     }
 
     fun openRoom(chatId: String, chatTitle: String, loadOlder: Boolean, topicId: Int = 0) {
