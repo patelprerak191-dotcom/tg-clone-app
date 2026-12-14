@@ -342,6 +342,7 @@ class ChatsScreen(
         msgRecycler = RecyclerView(ctx).apply {
             layoutManager = LinearLayoutManager(ctx).apply { stackFromEnd = true }
             adapter = msgAdapter
+            isNestedScrollingEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -413,7 +414,14 @@ class ChatsScreen(
         compCard.addView(sendRow)
         roomSection.addView(compCard)
 
-        root.addView(roomSection)
+        root.addView(
+            roomSection,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
         return root
     }
 
