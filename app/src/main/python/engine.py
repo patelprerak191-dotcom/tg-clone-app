@@ -145,6 +145,9 @@ bot_rr_index = 0
 login_client = None
 login_phone = ""
 login_hash = ""
+qr_login_obj = None
+qr_login_task = None
+qr_login_status = {"status": "idle", "msg": "QR login not started"}
 
 current_task = None
 pause_event = None
@@ -4419,3 +4422,85 @@ def ui_chat_transfer_msg(acc_id="", chat_id="", msg_id=0, mode="telegram", custo
         return json.dumps(run_coro(_prep(), 15))
     except Exception as e:
         return json.dumps({"ok": False, "msg": str(e)})
+
+
+def ui_start_qr_login():
+    """Start Telegram's official QR authorization flow and return its temporary tg:// URL."""
+    if not is_licensed():
+        return json.dumps({"ok": False, "msg": "Pehle Token activate karein!"})
+
+    async def _task():
+        global login_client, login_phone, login_hash
+        global qr_login_obj, qr_login_task, qr_login_status
+        if qr_login_task and not qr_login_task.done():
+            qr_login_task.cancel()
+        if login_client:
+            try:
+                await login_client.disconnect()
+            except Exception:
+                pass
+        aid, ahash = get_effective_api()
+        if not aid or not ahash:
+            return {"ok": False, "msg": "Telegram API ID/Hash available nahi hai."}
+        cli = _make_tg_client("", aid, ahash)
+        try:
+            await asyncio.wait_for(cli.connect(), timeout=20)
+            if await cli.is_user_authorized():
+                await cli.disconnect()
+                return {"ok": False, "msg": "Is device par Telegram account pehle se logged in hai."}
+            qr = await cli.qr_login()
+            login_client = cli
+            login_phone = ""
+            login_hash = ""
+            qr_login_obj = qr
+            qr_login_status = {"status": "pending", "msg": "QR scan ka wait ho raha hai..."}
+            qr_login_task = asyncio.create_task(_wait_for_qr_login(qr, cli))
+            add_log("🔳 Telegram QR login QR generated. Scan from Telegram Devices.")
+            return {"ok": True, "url": qr.url, "expires": qr.expires, "msg": "QR ready. Telegram app ke Devices section se scan karein."}
+        except Exception as exc:
+            try:
+                await cli.disconnect()
+            except Exception:
+                pass
+            qr_login_obj = None
+            qr_login_status = {"status": "error", "msg": str(exc)}
+            return {"ok": False, "msg": f"QR login start failed: {exc}"}
+
+    try:
+        return json.dumps(run_coro(_task(), 35))
+    except Exception as exc:
+        return json.dumps({"ok": False, "msg": str(exc)})
+
+
+async def _wait_for_qr_login(qr, cli):
+    global qr_login_status
+    try:
+        await qr.wait()
+        db["session"] = cli.session.save()
+        save_db()
+        await cli.disconnect()
+        await connect_saved_session()
+        qr_login_status = {"status": "success", "msg": "✅ Telegram QR login successful!"}
+        add_log("✅ Telegram QR login successful.")
+    except SessionPasswordNeededError:
+        qr_login_status = {"status": "need_2fa", "msg": "Telegram 2-Step Verification password required."}
+        add_log("🔐 QR login requires Telegram 2-Step Verification password.")
+    except asyncio.TimeoutError:
+        qr_login_status = {"status": "expired", "msg": "QR expire ho gaya. Naya QR generate karein."}
+        try:
+            await cli.disconnect()
+        except Exception:
+            pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        qr_login_status = {"status": "error", "msg": f"QR login failed: {exc}"}
+        add_log(f"❌ QR login failed: {exc}")
+        try:
+            await cli.disconnect()
+        except Exception:
+            pass
+
+
+def ui_qr_status():
+    return json.dumps(dict(qr_login_status))
