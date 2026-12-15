@@ -50,7 +50,8 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASS: ${{ secrets.KEY_PASS }}
           BUILD_NUMBER: ${{ github.run_number }}
-        run: gradle assembleDebug --no-daemon
+        run: |
+          gradle assembleDebug --no-daemon || (sleep 8 && gradle assembleDebug --no-daemon --refresh-dependencies)
 
       - name: Prepare Release Assets (APK + version.json)
         run: |
