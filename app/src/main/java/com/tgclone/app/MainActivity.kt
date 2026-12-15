@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.provider.OpenableColumns
@@ -42,6 +43,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
+import android.content.ContentValues
+import android.provider.MediaStore
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -2057,6 +2062,113 @@ class MainActivity : Activity() {
         lateinit var verifyOtpBtn: Button
         lateinit var verify2faBtn: Button
 
+
+        val qrImage = ImageView(this).apply {
+            visibility = View.GONE
+            adjustViewBounds = true
+            setPadding(12, 12, 12, 12)
+        }
+        val qrStatus = TextView(this).apply {
+            text = "QR login: Telegram app se scan karke sign in karein."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            visibility = View.GONE
+            setPadding(0, 8, 0, 8)
+        }
+        var currentQrBitmap: Bitmap? = null
+        var qrPolling = false
+        lateinit var saveQrBtn: Button
+        fun pollQrStatus() {
+            if (!qrPolling) return
+            executor.execute {
+                val state = safeJson(pyCall("ui_qr_status"))
+                uiHandler.post {
+                    val status = state.optString("status", "pending")
+                    qrStatus.text = state.optString("msg", "Waiting for QR scan...")
+                    when (status) {
+                        "success" -> {
+                            qrPolling = false
+                            qrImage.visibility = View.GONE
+                            saveQrBtn.visibility = View.GONE
+                            refreshUiState()
+                        }
+                        "expired", "error", "need_2fa" -> {
+                            qrPolling = false
+                            if (status == "need_2fa") {
+                                twoFaInput.visibility = View.VISIBLE
+                                verify2faBtn.visibility = View.VISIBLE
+                                qrStatus.text = "🔐 Telegram 2-Step Verification password enter karein."
+                            }
+                        }
+                        else -> uiHandler.postDelayed({ pollQrStatus() }, 1800)
+                    }
+                }
+            }
+        }
+        val startQrBtn = makeBtn("🔳 Login with Telegram QR", "#7C3AED") {
+            qrStatus.visibility = View.VISIBLE
+            qrStatus.text = "Connecting to Telegram..."
+            qrImage.visibility = View.GONE
+            saveQrBtn.visibility = View.GONE
+            executor.execute {
+                val res = safeJson(pyCall("ui_start_qr_login"))
+                uiHandler.post {
+                    toast(res.optString("msg", "QR login"))
+                    val qrUrl = res.optString("url", "")
+                    if (res.optBoolean("ok") && qrUrl.isNotBlank()) {
+                        try {
+                            val matrix = QRCodeWriter().encode(qrUrl, BarcodeFormat.QR_CODE, 720, 720)
+                            val bmp = Bitmap.createBitmap(720, 720, Bitmap.Config.ARGB_8888)
+                            for (x in 0 until 720) for (y in 0 until 720) {
+                                bmp.setPixel(x, y, if (matrix[x, y]) Color.BLACK else Color.WHITE)
+                            }
+                            currentQrBitmap = bmp
+                            qrImage.setImageBitmap(bmp)
+                            qrImage.visibility = View.VISIBLE
+                            saveQrBtn.visibility = View.VISIBLE
+                            qrStatus.text = "Telegram → Settings → Devices → Link Desktop Device → Scan QR"
+                            qrPolling = true
+                            pollQrStatus()
+                        } catch (ex: Exception) {
+                            qrStatus.text = "QR render error: ${ex.message}"
+                        }
+                    } else {
+                        qrStatus.text = res.optString("msg", "QR login start nahi hua.")
+                    }
+                }
+            }
+        }
+        saveQrBtn = makeBtn("💾 Save QR to Gallery", "#0D9488") {
+            val bmp = currentQrBitmap
+            if (bmp == null) {
+                toast("Pehle QR generate karein.")
+            } else {
+                try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, "oTgram-Telegram-Login-QR-${System.currentTimeMillis()}.png")
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/oT gram")
+                            put(MediaStore.Images.Media.IS_PENDING, 1)
+                        }
+                    }
+                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Gallery destination unavailable")
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IllegalStateException("QR image save failed")
+                    } ?: throw IllegalStateException("Cannot open Gallery file")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    }
+                    toast("QR Gallery/oT gram mein save ho gaya. ⚠️ Is QR ko private rakhein.")
+                } catch (ex: Exception) {
+                    toast("Gallery save error: ${ex.message}")
+                }
+            }
+        }.apply { visibility = View.GONE }
+
         val sendOtpBtn = makeBtn("📩 Send OTP", "#2563EB") {
             toast("Sending OTP...")
             val ph = phoneInput.text.toString()
@@ -2120,6 +2232,10 @@ class MainActivity : Activity() {
 
         container.addView(toggleApiBtn)
         container.addView(apiBox)
+        container.addView(startQrBtn)
+        container.addView(qrStatus)
+        container.addView(qrImage)
+        container.addView(saveQrBtn)
         container.addView(phoneInput)
         container.addView(sendOtpBtn)
         container.addView(otpInput)
