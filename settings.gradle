@@ -1,0 +1,2 @@
+rootProject.name = "oT gram"
+include ':app'
