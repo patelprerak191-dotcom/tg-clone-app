@@ -38,8 +38,19 @@ def get_media_uid(msg) -> str:
 
 
 def get_msg_topic_id(msg) -> int:
-    if getattr(msg, "reply_to", None) and getattr(msg.reply_to, "forum_topic", False):
-        return msg.reply_to.reply_to_top_id or msg.reply_to.reply_to_msg_id
+    # Topic-creation service messages are the topic root themselves.
+    action = getattr(msg, "action", None)
+    if action and action.__class__.__name__ == "MessageActionTopicCreate":
+        return int(getattr(msg, "id", 1) or 1)
+    header = getattr(msg, "reply_to", None)
+    if header:
+        top_id = getattr(header, "reply_to_top_id", None)
+        if top_id:
+            return int(top_id)
+        reply_id = getattr(header, "reply_to_msg_id", None)
+        if reply_id and getattr(header, "forum_topic", False):
+            return int(reply_id)
+    # Telegram's General forum topic has the stable topic id 1.
     return 1
 
 
