@@ -321,6 +321,8 @@ class CloneEngine:
         v = d = p = t = tot = skipped = protected_cnt = 0
         total_bytes = 0
         async for m in self.session_mgr.user_client.iter_messages(src_id, **kwargs):
+            if mode == "only_topic" and topic_id and int(get_msg_topic_id(m)) != int(topic_id):
+                continue
             if max_msg_id and m.id > max_msg_id:
                 break
             if m.action:
@@ -561,13 +563,15 @@ class CloneEngine:
             if only_ids:
                 for mid in only_ids:
                     m = await self.session_mgr.user_client.get_messages(src_id, ids=int(mid))
-                    if m:
+                    if m and (mode != "only_topic" or not topic_id or int(get_msg_topic_id(m)) == int(topic_id)):
                         yield m
             else:
                 kw = {"min_id": int(task.get("last_msg_id", 0)), "reverse": True}
                 if mode == "only_topic" and topic_id:
                     kw["reply_to"] = topic_id
                 async for m in self.session_mgr.user_client.iter_messages(src_id, **kw):
+                    if mode == "only_topic" and topic_id and int(get_msg_topic_id(m)) != int(topic_id):
+                        continue
                     yield m
 
         try:
@@ -659,7 +663,11 @@ class CloneEngine:
                 elif gap > 0:
                     await asyncio.sleep(gap)
 
-            if self.license_mgr.is_licensed() and task.get("status") == "running":
+            latest = self.storage.get_task(task_id) or task
+            if latest.get("status") == "cancelled":
+                task["status"] = "cancelled"
+                self.storage.upsert_task(task)
+            elif self.license_mgr.is_licensed() and task.get("status") == "running":
                 task["status"] = "completed"
                 self.storage.upsert_task(task)
                 self.progress_fn(100, f"Completed ({copied}/{total}) -> {dest_title}")
