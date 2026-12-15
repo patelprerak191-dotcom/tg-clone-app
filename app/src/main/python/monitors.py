@@ -188,6 +188,10 @@ class MonitorEngine:
                             break
                         while self.clone_engine.current_task and not self.clone_engine.current_task.done():
                             await asyncio.sleep(3)
+                        if mon["mode"] == "only_topic" and mon.get("topic_id") and int(get_msg_topic_id(msg)) != int(mon["topic_id"]):
+                            cur["last_msg_id"] = msg.id
+                            self.storage.upsert_monitor(cur)
+                            continue
                         if msg.action:
                             cur["last_msg_id"] = msg.id
                             self.storage.upsert_monitor(cur)
