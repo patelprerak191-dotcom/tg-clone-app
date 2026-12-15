@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from utils import mask_sensitive
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class AppStorage:
@@ -64,7 +64,9 @@ class AppStorage:
                     topic_map TEXT DEFAULT '{}',
                     paused INTEGER DEFAULT 0,
                     backfill_done INTEGER DEFAULT 0,
-                    last_msg_id INTEGER DEFAULT 0
+                    last_msg_id INTEGER DEFAULT 0,
+                    anchor_id INTEGER DEFAULT 0,
+                    range_mode TEXT DEFAULT 'all'
                 );
                 CREATE TABLE IF NOT EXISTS seen_media (
                     uid TEXT PRIMARY KEY,
@@ -112,6 +114,16 @@ class AppStorage:
                 """
             )
             cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('db_version', '1')")
+            self.conn.commit()
+            ver = 1
+
+        if ver < 2:
+            cols = {r["name"] for r in cur.execute("PRAGMA table_info(monitors)").fetchall()}
+            if "anchor_id" not in cols:
+                cur.execute("ALTER TABLE monitors ADD COLUMN anchor_id INTEGER DEFAULT 0")
+            if "range_mode" not in cols:
+                cur.execute("ALTER TABLE monitors ADD COLUMN range_mode TEXT DEFAULT 'all'")
+            cur.execute("UPDATE meta SET value='2' WHERE key='db_version'")
             self.conn.commit()
 
     # ---- Settings KV ----
@@ -286,8 +298,8 @@ class AppStorage:
                 INSERT OR REPLACE INTO monitors(
                     mkey, source_id, source_title, dest_id, dest_title,
                     dest_topic_id, dest_is_forum, use_bot, mode, topic_id,
-                    topic_map, paused, backfill_done, last_msg_id
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    topic_map, paused, backfill_done, last_msg_id, anchor_id, range_mode
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     mon["mkey"],
@@ -304,6 +316,8 @@ class AppStorage:
                     1 if mon.get("paused") else 0,
                     1 if mon.get("backfill_done") else 0,
                     int(mon.get("last_msg_id", 0)),
+                    int(mon.get("anchor_id", 0)),
+                    mon.get("range_mode", "all"),
                 ),
             )
             self.conn.commit()
