@@ -29,6 +29,7 @@ class CloneScreen(
     private lateinit var previewCard: LinearLayout
     private lateinit var previewBodyTv: TextView
     private lateinit var tasksContainer: LinearLayout
+    private lateinit var monitorsContainer: LinearLayout
 
     private var selectedMode = "no_topics"
     private var selectedRange = "all"
@@ -314,6 +315,9 @@ class CloneScreen(
         })
         tasksContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         queueCard.addView(tasksContainer)
+        queueCard.addView(ThemeSystem.titleWithHelp(ctx, pal, "24/7 Group & Topic Monitors"))
+        monitorsContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        queueCard.addView(monitorsContainer)
         root.addView(queueCard)
 
         return root
@@ -398,36 +402,50 @@ class CloneScreen(
             }
         }
         val monitors = d.optJSONArray("monitors") ?: JSONArray()
-        if (monitors.length() > 0) {
-            tasksContainer.addView(TextView(ctx).apply {
-                text = "24/7 Monitor Processes"
-                setTextColor(pal.textPrimary)
-                setPadding(0, ThemeSystem.dp(ctx, 10), 0, ThemeSystem.dp(ctx, 6))
+        monitorsContainer.removeAllViews()
+        if (monitors.length() == 0) {
+            monitorsContainer.addView(TextView(ctx).apply {
+                text = "No active 24/7 monitors."
+                setTextColor(pal.textSecondary)
             })
+        } else {
             for (i in 0 until monitors.length()) {
                 val m = monitors.getJSONObject(i)
                 val mkey = m.optString("mkey")
+                val mode = m.optString("mode", "no_topics")
+                val scopeLabel = when (mode) {
+                    "only_topic" -> "TOPIC ONLY • ID " + m.optString("topic_id")
+                    "all_topics" -> "GROUP • ALL FORUM TOPICS"
+                    else -> "GROUP / CHANNEL • ALL MESSAGES"
+                }
+                val scanLabel = if (m.optBoolean("backfill_done")) "LIVE 24/7" else "INITIAL SCAN IN PROGRESS"
                 val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     background = ThemeSystem.roundedBg(pal.bg, 10, pal.stroke, ctx)
                     val pad = ThemeSystem.dp(ctx, 10)
                     setPadding(pad, pad, pad, pad)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(0, 0, 0, ThemeSystem.dp(ctx, 8)) }
                 }
                 row.addView(TextView(ctx).apply {
                     text = m.optString("source_title") + " -> " + m.optString("dest_title") +
-                        "\nStatus: " + if (m.optBoolean("paused")) "PAUSED" else "RUNNING"
+                        "\n" + scopeLabel + "\n" + scanLabel +
+                        "\nLast scanned message: " + m.optLong("last_msg_id")
                     setTextColor(pal.textPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 })
                 row.addView(ThemeSystem.primaryButton(ctx, "Cancel Permanently", pal.danger) {
-                    ThemeSystem.confirmAction(ctx, "Cancel This Monitor?", "This 24/7 monitor will be stopped and removed.", "Cancel Permanently") {
+                    ThemeSystem.confirmAction(ctx, "Cancel This Monitor?", "This group/topic monitor will stop permanently.", "Cancel Permanently") {
                         scope.launch {
                             val r = vm.callStateApi("ui_cancel_process", "monitor", mkey)
-                            ThemeSystem.showSnack(tasksContainer, r.optString("message", "Cancelled"))
+                            ThemeSystem.showSnack(monitorsContainer, r.optString("message", "Cancelled"))
                             vm.refreshState()
                         }
                     }
                 })
-                tasksContainer.addView(row)
+                monitorsContainer.addView(row)
             }
         }
     }
