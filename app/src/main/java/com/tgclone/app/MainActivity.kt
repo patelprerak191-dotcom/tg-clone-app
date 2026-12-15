@@ -879,7 +879,7 @@ class MainActivity : Activity() {
 
         // --- LICENSE & STORAGE BADGE BAR ---
         licenseBanner = TextView(this).apply {
-            text = "🛡️ Checking Device License..."
+            text = "🟢 oT gram Active • 💾 RAM Streaming Ready"
             setTextColor(Color.parseColor("#A7F3D0"))
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
@@ -953,7 +953,7 @@ class MainActivity : Activity() {
         // ============================================================
         // 1. ACTIVATION CARD (Shown until Device Token is Activated)
         // ============================================================
-        activationCard = makeCard()
+        activationCard = makeCard().apply { visibility = View.GONE }
         activationCard.addView(makeTitle("🔒 Activate Device Token"))
 
         val devId = getPersistentDeviceId()
@@ -1491,7 +1491,7 @@ class MainActivity : Activity() {
         adminOwnerCard.addView(makeBtn("👑 Open Owner Admin Panel", "#7C3AED") {
             openOwnerAdminDialog()
         })
-        tabPageAccounts.addView(adminOwnerCard)
+        // Token manager removed: app no longer uses device licenses or activation tokens.
 
         mainAppShell.addView(tabPageAccounts)
 
@@ -3157,7 +3157,7 @@ class MainActivity : Activity() {
                     val licensed = obj.optBoolean("licensed")
                     val loggedIn = obj.optBoolean("logged_in")
                     statusBanner.text = obj.optString("status", "Running...")
-                    licenseBanner.text = "🛡️ Plan: " + obj.optString("license_info", "🔒 Locked") + "  •  💾 Storage: 0 MB (RAM Pipe)"
+                    licenseBanner.text = "🟢 oT gram Active  •  💾 Storage: 0 MB (RAM Pipe)"
 
                     val srvPort = obj.optInt("stream_port", 0)
                     if (srvPort > 0) localStreamPort = srvPort
