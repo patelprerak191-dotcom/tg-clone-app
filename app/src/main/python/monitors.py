@@ -24,10 +24,12 @@ class MonitorEngine:
         for mon in self.storage.list_monitors():
             if int(mon["source_id"]) != int(event.chat_id):
                 continue
-            if mon["paused"] or not mon["backfill_done"]:
+            if mon["paused"] or mon.get("cancelled"):
                 continue
-            if mon["mode"] == "only_topic" and get_msg_topic_id(event.message) != mon.get("topic_id"):
+            if mon["mode"] == "only_topic" and int(get_msg_topic_id(event.message)) != int(mon.get("topic_id") or 0):
                 continue
+            # Queue messages arriving during the initial scan too; live_loop
+            # waits for backfill_done so no message is lost during the hand-off.
             await self.queue.put((mon["mkey"], int(event.message.id)))
 
     async def add_monitor(self, mode: str, range_mode: str, link: str):
@@ -36,10 +38,17 @@ class MonitorEngine:
         src_id, topic_id, anchor_id = await self.clone_engine.parse_msg_link(link)
         if not src_id or not anchor_id:
             raise ValueError("Invalid Telegram message link")
-        if mode == "only_topic" and not topic_id:
-            raise ValueError("For 'Only Topic', paste a message link from inside that topic")
+        # Infer scope from the actual Telegram link. A topic message link always
+        # means topic-only monitoring; a group/channel link means group scope.
+        # Preserve explicit all_topics mode when the user selected it for a forum.
+        if topic_id:
+            mode = "only_topic"
+        elif mode == "only_topic":
+            raise ValueError("Paste a message link from inside the exact forum topic")
+        else:
+            mode = "all_topics" if mode == "all_topics" else "no_topics"
 
-        mkey = f"{src_id}_{topic_id or mode}"
+        mkey = f"{src_id}_{topic_id if mode == 'only_topic' else mode}"
         if self.storage.get_monitor(mkey):
             raise ValueError("Already monitoring this source")
 
@@ -78,6 +87,8 @@ class MonitorEngine:
             if not linked_ul and self.storage.list_bots():
                 use_bot = await self.session_mgr.try_promote_bots(dest_id)
 
+        # Persist a scan window based on the pasted message link.
+        # "below" = link message and newer; "above" = older messages up to link.
         start_from = max(0, anchor_id - 1) if (range_mode or "").lower() == "below" else 0
         mon = {
             "mkey": mkey,
@@ -90,6 +101,8 @@ class MonitorEngine:
             "use_bot": use_bot,
             "mode": mode,
             "topic_id": topic_id,
+            "anchor_id": int(anchor_id),
+            "range_mode": (range_mode or "all").lower(),
             "topic_map": tmap,
             "paused": False,
             "backfill_done": False,
@@ -109,6 +122,8 @@ class MonitorEngine:
                 if not await self.session_mgr.ensure_user_connected():
                     return False
                 reply_to = mon.get("dest_topic_id")
+                if mon.get("mode") == "only_topic" and mon.get("dest_topic_id"):
+                    reply_to = int(mon["dest_topic_id"])
                 if mon.get("mode") == "all_topics" and mon.get("dest_is_forum"):
                     fresh = await self.session_mgr.user_client.get_messages(mon["source_id"], ids=msg_id)
                     if not fresh or fresh.action:
@@ -156,13 +171,15 @@ class MonitorEngine:
                 found = True
                 mkey = mon["mkey"]
                 kw = {"min_id": int(mon["last_msg_id"]), "reverse": True}
+                if (mon.get("range_mode") or "").lower() == "above":
+                    kw = {"max_id": int(mon.get("anchor_id") or 0) + 1, "reverse": True}
                 if mon["mode"] == "only_topic" and mon.get("topic_id"):
-                    kw["reply_to"] = mon["topic_id"]
+                    kw["reply_to"] = int(mon["topic_id"])
                 interrupted = False
                 try:
                     async for msg in self.session_mgr.user_client.iter_messages(mon["source_id"], **kw):
                         cur = self.storage.get_monitor(mkey)
-                        if not cur or cur["paused"] or not self.license_mgr.is_licensed():
+                        if not cur or cur["paused"] or cur.get("cancelled") or not self.license_mgr.is_licensed():
                             interrupted = True
                             break
                         while self.clone_engine.current_task and not self.clone_engine.current_task.done():
@@ -183,7 +200,7 @@ class MonitorEngine:
                             self.storage.upsert_monitor(cur)
                     if not interrupted:
                         cur = self.storage.get_monitor(mkey)
-                        if cur and not cur["paused"]:
+                        if cur and not cur["paused"] and not cur.get("cancelled"):
                             cur["backfill_done"] = True
                             self.storage.upsert_monitor(cur)
                             self.log_fn(f"Monitor synced & 24/7 live: {cur['source_title']}", "INFO")
@@ -196,10 +213,14 @@ class MonitorEngine:
     async def live_loop(self):
         while True:
             mkey, msg_id = await self.queue.get()
+            mon = self.storage.get_monitor(mkey)
+            while mon and not mon["paused"] and not mon.get("cancelled") and not mon["backfill_done"]:
+                await asyncio.sleep(1)
+                mon = self.storage.get_monitor(mkey)
             while self.clone_engine.current_task and not self.clone_engine.current_task.done():
                 await asyncio.sleep(3)
             mon = self.storage.get_monitor(mkey)
-            if not mon or mon["paused"] or not self.license_mgr.is_licensed() or msg_id <= mon["last_msg_id"]:
+            if not mon or mon["paused"] or mon.get("cancelled") or not self.license_mgr.is_licensed() or msg_id <= mon["last_msg_id"]:
                 self.queue.task_done()
                 continue
             async with self.lock:
