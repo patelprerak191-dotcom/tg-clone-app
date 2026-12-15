@@ -81,7 +81,12 @@ chaquopy {
     }
 }
 
+repositories {
+    google()
+    mavenCentral()
+}
+
 dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
-    implementation "com.google.zxing:core:3.5.3"
+    implementation("com.google.zxing:core:3.5.3")
 }
