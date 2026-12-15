@@ -693,14 +693,7 @@ def verify_and_activate_key(key_str):
 
 
 def is_licensed():
-    lic = db.get("license")
-    if not lic:
-        return False
-    if lic.get("device_id") and DEVICE_ID and lic.get("device_id") != DEVICE_ID:
-        return False
-    expiry = lic.get("expiry", 0)
-    if expiry > 0 and now_server_ts() >= expiry:
-        return False
+    # oT gram is owner-configured; no device license/token gate.
     return True
 
 
@@ -1765,7 +1758,6 @@ def init_engine(*args):
         monitor_queue = asyncio.Queue()
         monitor_lock = asyncio.Lock()
         loop.create_task(start_local_stream_server())
-        loop.create_task(license_watchdog_worker())
         loop.create_task(connect_saved_session())
         loop.create_task(monitor_backfill_worker())
         loop.create_task(monitor_live_worker())
