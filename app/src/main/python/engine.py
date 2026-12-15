@@ -1788,6 +1788,20 @@ def run_coro(coro, timeout=30):
 
 
 # ---------------- UI BRIDGE FUNCTIONS ----------------
+def _make_tg_client(session_str, aid, ahash):
+    # connection_retries=2 & retry_delay=1 prevent Telethon from hanging in infinite reconnect loops
+    # when a mobile ISP blocks or throttles raw MTProto TCP/IP packets on Android.
+    return TelegramClient(
+        StringSession(session_str or ""),
+        aid,
+        ahash,
+        connection_retries=2,
+        retry_delay=1,
+        request_retries=2,
+        timeout=12,
+    )
+
+
 def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
     if not is_licensed():
         msg = "Pehle Token activate karein!"
@@ -1822,41 +1836,53 @@ def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
         login_client = None
         if old_cli:
             try:
-                await old_cli.disconnect()
+                await asyncio.wait_for(old_cli.disconnect(), timeout=4)
             except Exception:
                 pass
 
-        add_log(f"⏳ Connecting to Telegram for {p} (API:{aid})...")
-        cli = TelegramClient(StringSession(), aid, ahash)
-        try:
-            await asyncio.wait_for(cli.connect(), timeout=15)
-            add_log(f"📩 Requesting OTP code for {p}...")
-            sent = await asyncio.wait_for(cli.send_code_request(p), timeout=20)
-            login_client = cli
-            login_phone = p
-            login_hash = sent.phone_code_hash
-            delivery = type(getattr(sent, "type", None)).__name__ if getattr(sent, "type", None) else "Telegram"
-            add_log(f"✅ OTP requested via {delivery} for {p}")
-            return {"ok": True, "msg": f"OTP sent ({delivery})! Code check karein."}
-        except asyncio.TimeoutError:
+        last_err = "Telegram MTProto connection timeout"
+        for attempt in (1, 2):
+            cli = _make_tg_client("", aid, ahash)
+            step_name = "connect"
             try:
-                await cli.disconnect()
-            except Exception:
-                pass
-            err_msg = "Telegram server timeout — network/VPN/DNS check karke dobara try karein."
-            add_log(f"❌ {err_msg}")
-            return {"ok": False, "msg": err_msg}
-        except Exception as exc:
-            try:
-                await cli.disconnect()
-            except Exception:
-                pass
-            err_msg = f"OTP error: {exc}"
-            add_log(f"❌ {err_msg}")
-            return {"ok": False, "msg": err_msg}
+                add_log(f"⏳ Connecting to Telegram DC (try {attempt}/2, API:{aid})...")
+                connected = await asyncio.wait_for(cli.connect(), timeout=12)
+                if connected is False and not cli.is_connected():
+                    raise ConnectionError("TCP connect returned False (ISP/network blocking MTProto)")
+                step_name = "send_code"
+                add_log(f"📩 Requesting OTP for {p} (try {attempt}/2)...")
+                otp_timeout = 22 if attempt == 1 else 30
+                sent = await asyncio.wait_for(cli.send_code_request(p), timeout=otp_timeout)
+                login_client = cli
+                login_phone = p
+                login_hash = sent.phone_code_hash
+                delivery = type(getattr(sent, "type", None)).__name__ if getattr(sent, "type", None) else "Telegram"
+                add_log(f"✅ OTP requested via {delivery} for {p}")
+                return {"ok": True, "msg": f"OTP sent ({delivery})! Code check karein."}
+            except asyncio.TimeoutError:
+                try:
+                    await asyncio.wait_for(cli.disconnect(), timeout=3)
+                except Exception:
+                    pass
+                last_err = f"Telegram {step_name} timeout (try {attempt}/2)"
+                add_log(f"⚠️ {last_err}")
+                if attempt == 1:
+                    await asyncio.sleep(1.0)
+            except Exception as exc:
+                try:
+                    await asyncio.wait_for(cli.disconnect(), timeout=3)
+                except Exception:
+                    pass
+                err_msg = f"OTP error ({step_name}): {exc}"
+                add_log(f"❌ {err_msg}")
+                return {"ok": False, "msg": err_msg}
+
+        err_msg = f"{last_err} — Mobile Data/Wi-Fi switch ya VPN/DNS check karein."
+        add_log(f"❌ {err_msg}")
+        return {"ok": False, "msg": err_msg}
 
     try:
-        return json.dumps(run_coro(_task(), 40))
+        return json.dumps(run_coro(_task(), 70))
     except Exception as e:
         err_msg = f"OTP request failed: {e}"
         add_log(f"❌ {err_msg}")
