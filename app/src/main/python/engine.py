@@ -1787,10 +1787,7 @@ def run_coro(coro, timeout=30):
     return fut.result(timeout=timeout)
 
 
-# ---------------- UI BRIDGE FUNCTIONS ----------------
 def _make_tg_client(session_str, aid, ahash):
-    # connection_retries=2 & retry_delay=1 prevent Telethon from hanging in infinite reconnect loops
-    # when a mobile ISP blocks or throttles raw MTProto TCP/IP packets on Android.
     return TelegramClient(
         StringSession(session_str or ""),
         aid,
@@ -1802,6 +1799,7 @@ def _make_tg_client(session_str, aid, ahash):
     )
 
 
+# ---------------- UI BRIDGE FUNCTIONS ----------------
 def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
     if not is_licensed():
         msg = "Pehle Token activate karein!"
@@ -1887,8 +1885,6 @@ def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
         err_msg = f"OTP request failed: {e}"
         add_log(f"❌ {err_msg}")
         return json.dumps({"ok": False, "msg": err_msg})
-
-
 def ui_verify_otp(code_str):
     if not login_client:
         return json.dumps({"ok": False, "need_2fa": False, "msg": "Pehle Send OTP dabayein!"})
