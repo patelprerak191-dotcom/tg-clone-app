@@ -1790,10 +1790,14 @@ def run_coro(coro, timeout=30):
 # ---------------- UI BRIDGE FUNCTIONS ----------------
 def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
     if not is_licensed():
-        return json.dumps({"ok": False, "msg": "Pehle Token activate karein!"})
+        msg = "Pehle Token activate karein!"
+        add_log(f"❌ {msg}")
+        return json.dumps({"ok": False, "msg": msg})
     p = (phone or "").replace(" ", "").strip()
     if not p.startswith("+") or len(p) < 10:
-        return json.dumps({"ok": False, "msg": "Country code ke sath number dalein (e.g. +919876543210)"})
+        msg = "Country code ke sath number dalein (e.g. +919876543210)"
+        add_log(f"❌ {msg}")
+        return json.dumps({"ok": False, "msg": msg})
 
     cid_clean = re.sub(r"\D", "", str(custom_id_str or ""))
     chash_clean = str(custom_hash_str or "").strip()
@@ -1808,25 +1812,55 @@ def ui_send_code(phone, custom_id_str="", custom_hash_str=""):
 
     aid, ahash = get_effective_api()
     if not aid or not ahash:
-        return json.dumps({
-            "ok": False,
-            "need_api": True,
-            "msg": f"API ID ({aid}) ya API Hash empty hai! my.telegram.org se lekar dalein."
-        })
+        msg = f"API ID ({aid}) ya API Hash empty hai! my.telegram.org se lekar dalein."
+        add_log(f"❌ {msg}")
+        return json.dumps({"ok": False, "need_api": True, "msg": msg})
 
     async def _task():
         global login_client, login_phone, login_hash
-        login_client = TelegramClient(StringSession(), aid, ahash)
-        await login_client.connect()
-        sent = await login_client.send_code_request(p)
-        login_phone = p
-        login_hash = sent.phone_code_hash
-        return {"ok": True, "msg": "OTP sent to Telegram!"}
+        old_cli = login_client
+        login_client = None
+        if old_cli:
+            try:
+                await old_cli.disconnect()
+            except Exception:
+                pass
+
+        add_log(f"⏳ Connecting to Telegram for {p} (API:{aid})...")
+        cli = TelegramClient(StringSession(), aid, ahash)
+        try:
+            await asyncio.wait_for(cli.connect(), timeout=15)
+            add_log(f"📩 Requesting OTP code for {p}...")
+            sent = await asyncio.wait_for(cli.send_code_request(p), timeout=20)
+            login_client = cli
+            login_phone = p
+            login_hash = sent.phone_code_hash
+            delivery = type(getattr(sent, "type", None)).__name__ if getattr(sent, "type", None) else "Telegram"
+            add_log(f"✅ OTP requested via {delivery} for {p}")
+            return {"ok": True, "msg": f"OTP sent ({delivery})! Code check karein."}
+        except asyncio.TimeoutError:
+            try:
+                await cli.disconnect()
+            except Exception:
+                pass
+            err_msg = "Telegram server timeout — network/VPN/DNS check karke dobara try karein."
+            add_log(f"❌ {err_msg}")
+            return {"ok": False, "msg": err_msg}
+        except Exception as exc:
+            try:
+                await cli.disconnect()
+            except Exception:
+                pass
+            err_msg = f"OTP error: {exc}"
+            add_log(f"❌ {err_msg}")
+            return {"ok": False, "msg": err_msg}
 
     try:
-        return json.dumps(run_coro(_task(), 25))
+        return json.dumps(run_coro(_task(), 40))
     except Exception as e:
-        return json.dumps({"ok": False, "msg": str(e)})
+        err_msg = f"OTP request failed: {e}"
+        add_log(f"❌ {err_msg}")
+        return json.dumps({"ok": False, "msg": err_msg})
 
 
 def ui_verify_otp(code_str):
