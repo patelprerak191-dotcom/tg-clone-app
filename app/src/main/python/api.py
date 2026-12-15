@@ -152,7 +152,7 @@ class OTGramEngine:
             ok = await self.session_mgr.connect_active_account()
             if ok:
                 asyncio.create_task(self.chat_api.preload_all_accounts_bg())
-                await self.clone_engine.resume_checkpoint_if_any()
+                # Interrupted tasks remain checkpointed. Resume only after the user presses Resume.
 
     async def _license_watchdog(self):
         await asyncio.sleep(2.0)
