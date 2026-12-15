@@ -525,11 +525,15 @@ class CloneEngine:
     async def resume_checkpoint_if_any(self):
         if self.current_task and not self.current_task.done():
             return
-        for t in self.storage.list_tasks(10):
-            if t.get("status") == "running":
+        for t in self.storage.list_tasks(50):
+            if t.get("status") in ("running", "paused"):
+                # This method is now called only by the explicit Resume control.
+                t["status"] = "running"
+                self.storage.upsert_task(t)
                 self.active_task_id = t["id"]
                 self.current_task = asyncio.create_task(self._execute_task(t["id"]))
-                self.log_fn(f"Auto-resumed checkpoint task: {t['title']}", "INFO")
+                self.log_fn(f"Manually resumed checkpoint task: {t['title']}", "INFO")
+                self.notify_ui_fn("task_updated")
                 break
 
     async def _execute_task(self, task_id: str):
