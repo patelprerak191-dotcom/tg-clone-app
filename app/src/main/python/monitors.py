@@ -122,8 +122,12 @@ class MonitorEngine:
                 if not await self.session_mgr.ensure_user_connected():
                     return False
                 reply_to = mon.get("dest_topic_id")
-                if mon.get("mode") == "only_topic" and mon.get("dest_topic_id"):
-                    reply_to = int(mon["dest_topic_id"])
+                if mon.get("mode") == "only_topic":
+                    fresh = await self.session_mgr.user_client.get_messages(mon["source_id"], ids=msg_id)
+                    if not fresh or fresh.action or int(get_msg_topic_id(fresh)) != int(mon.get("topic_id") or 0):
+                        return True
+                    if mon.get("dest_topic_id"):
+                        reply_to = int(mon["dest_topic_id"])
                 if mon.get("mode") == "all_topics" and mon.get("dest_is_forum"):
                     fresh = await self.session_mgr.user_client.get_messages(mon["source_id"], ids=msg_id)
                     if not fresh or fresh.action:
